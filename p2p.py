@@ -2680,10 +2680,18 @@ def _reserve_save_path(save_dir, filename):
     """
     for name in _numbered_names(filename):
         path = os.path.join(save_dir, name)
+        if os.path.lexists(path):
+            continue
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             continue
+        except PermissionError:
+            # Windows reports a folder (or a file being deleted) with this
+            # name as "permission denied", not "already exists".
+            if os.path.lexists(path):
+                continue
+            raise
         os.close(fd)
         return path
     raise OSError(f"no free name left for '{filename}'")

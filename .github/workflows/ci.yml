@@ -15,12 +15,16 @@ concurrency:
 jobs:
   python:
     name: CLI tests (Python ${{ matrix.python }}, Linux)
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.13"]
+        include:
+          - python: "3.8"           # oldest Python setup-python still ships; needs an older image
+            os: ubuntu-22.04
+          - python: "3.13"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

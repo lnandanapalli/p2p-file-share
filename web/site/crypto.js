@@ -67,7 +67,7 @@ export const kdf = (h, label) => hmac(h, enc.encode(label));
 
 // ---- codes ------------------------------------------------------------------
 //
-// "482193-apple-river-ocean": the number picks a relay mailbox (not secret),
+// "482193-apple-cactus-jungle": the number picks a relay mailbox (not secret),
 // the words are the SPAKE2 password (30 bits).
 
 export const CODE_WORDS = 3;
@@ -96,7 +96,7 @@ export function parseCode(input) {
   if (hashAt >= 0) s = s.slice(hashAt + 1);
   const parts = s.toLowerCase().replace(/[-_.,]/g, " ").split(/\s+/).filter(Boolean);
   if (parts.length !== 1 + CODE_WORDS || !/^[0-9]{1,6}$/.test(parts[0]))
-    throw new Error(`A code is a number and ${CODE_WORDS} words, like 482193-apple-river-ocean.`);
+    throw new Error(`A code is a number and ${CODE_WORDS} words, like 482193-apple-cactus-jungle.`);
   for (const w of parts.slice(1))
     if (!WORD_INDEX.has(w)) throw new Error(`"${w}" isn't one of the code words. Check the spelling.`);
   parts[0] = String(parseInt(parts[0], 10));

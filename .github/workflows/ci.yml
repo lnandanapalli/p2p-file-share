@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:                 # every branch
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: CLI tests (Python ${{ matrix.python }}, Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-go@v5      # the relay tests build the real relay
+        with:
+          go-version-file: relay/go.mod
+          cache: false
+      - name: Lint (pyflakes) and check the minimum Python version (3.6)
+        if: matrix.python == '3.13'
+        run: |
+          pip install pyflakes vermin
+          python -m pyflakes p2p.py tests/
+          vermin --no-tips --violations -t=3.6- p2p.py
+      - name: Unit tests
+        run: python -m unittest discover -s tests -p "test_unit.py" -v
+      - name: Transfer tests (Python <-> Python, Python <-> PowerShell, through the relay)
+        run: |
+          pwsh --version
+          python -m unittest discover -s tests -p "test_transfer.py" -v
+
+  windows:
+    name: CLI on Windows (Python, PowerShell 5.1 and 7)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Unit tests
+        run: python -m unittest discover -s tests -p "test_unit.py" -v
+      - name: p2p.ps1 compiles under Windows PowerShell 5.1 (C# 5)
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion
+          # Twice in one session: the second run must reuse the compiled engine.
+          & .\p2p.ps1 --help | Select-Object -Last 2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\p2p.ps1 --help | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: p2p.ps1 runs under PowerShell 7
+        shell: pwsh
+        run: |
+          & ./p2p.ps1 --help | Select-Object -Last 2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  go:
+    name: Go (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [relay, web]
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.dir }}/go.mod
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race -count=1 -v ./...
+      - name: Docker image builds
+        run: docker build -q -t p2p-${{ matrix.dir }}:ci .
+
+  web:
+    name: Browser client (unit + end-to-end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: relay/go.mod
+          cache: false
+      - name: Unit tests
+        run: node --test web/test/*.test.mjs
+      - name: Install Playwright and Chromium (outside the repo)
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" playwright
+          npx --prefix "$RUNNER_TEMP/pw" playwright install --with-deps chromium
+      - name: Start the relay and the web server
+        run: |
+          (cd relay && go build -o "$RUNNER_TEMP/relay" .)
+          (cd web && go build -o "$RUNNER_TEMP/web" .)
+          RELAY_ADDR=127.0.0.1:8080 RELAY_ALLOWED_ORIGINS=http://127.0.0.1:9090 "$RUNNER_TEMP/relay" &
+          WEB_ADDR=127.0.0.1:9090 RELAY_URL=http://127.0.0.1:8080 "$RUNNER_TEMP/web" &
+          for i in $(seq 1 50); do curl -fs http://127.0.0.1:9090/healthz && curl -fs http://127.0.0.1:8080/healthz && break; sleep 0.2; done
+      - name: End-to-end transfers between two browsers
+        env:
+          PLAYWRIGHT_DIR: ${{ runner.temp }}/pw
+          WEB_URL: http://127.0.0.1:9090
+        run: node web/test/e2e.mjs

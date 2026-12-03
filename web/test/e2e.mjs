@@ -1,0 +1,89 @@
+// Browser end-to-end test: two Chromium pages send a file to each other
+// through a local relay and web server.
+//
+//   WEB_URL=http://127.0.0.1:9090 node web/test/e2e.mjs
+//
+// Needs Playwright with Chromium. PLAYWRIGHT_DIR may point at a folder whose
+// node_modules holds it (CI installs it outside the repo).
+import { createRequire } from "node:module";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const require = createRequire(process.env.PLAYWRIGHT_DIR ? join(process.env.PLAYWRIGHT_DIR, "x.js") : import.meta.url);
+const { chromium } = require("playwright");
+
+const WEB = process.env.WEB_URL || "http://127.0.0.1:9090";
+const dir = mkdtempSync(join(tmpdir(), "p2pweb-"));
+const payload = join(dir, "payload.bin");
+writeFileSync(payload, randomBytes(5 * 1024 * 1024));
+const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
+
+const browser = await chromium.launch({ args: ["--disable-features=WebRtcHideLocalIpsWithMdns"] });
+const errors = [];
+
+async function page(name) {
+  const ctx = await browser.newContext({ acceptDownloads: true });
+  const p = await ctx.newPage();
+  p.on("pageerror", (e) => errors.push(`${name}: ${e.message}`));
+  await p.addInitScript(() => { delete window.showSaveFilePicker; });   // in-memory download path
+  await p.goto(WEB);
+  return p;
+}
+
+async function transfer(mode) {
+  const snd = await page("sender"), rcv = await page("receiver");
+  const transport = [];
+  snd.on("console", (m) => { if (/Connected via/.test(m.text())) transport.push(m.text()); });
+  if (mode === "relay") await snd.check("#send-relay", { force: true });
+  await snd.setInputFiles("#file", payload);
+  await snd.waitForSelector("#code-box:not([hidden])");
+  const code = await snd.textContent("#code");
+  if (!/^\d{6}-[a-z]+-[a-z]+-[a-z]+$/.test(code)) throw new Error(`bad code ${code}`);
+  await rcv.click("#tab-recv");
+  await rcv.fill("#code-input", code);
+  await rcv.click("#recv-btn");
+  await rcv.waitForSelector("#offer:not([hidden])", { timeout: 60000 });
+  const download = rcv.waitForEvent("download", { timeout: 120000 });
+  await rcv.click("#accept");
+  const got = join(dir, `got-${mode}.bin`);
+  await (await download).saveAs(got);
+  await snd.waitForSelector("#status.ok", { timeout: 30000 });
+  await rcv.waitForSelector("#status.ok", { timeout: 30000 });
+  if (sha(got) !== sha(payload)) throw new Error(`${mode}: received file differs`);
+  const want = mode === "relay" ? "the relay" : "WebRTC";
+  if (!transport.some((t) => t.includes(want))) throw new Error(`${mode}: expected ${want}, saw ${transport}`);
+  console.log(`ok - ${mode}: 5 MB transferred, identical (${transport[0]})`);
+  await snd.context().close(); await rcv.context().close();
+}
+
+async function wrongCode() {
+  const snd = await page("sender"), rcv = await page("receiver");
+  await snd.setInputFiles("#file", payload);
+  await snd.waitForSelector("#code-box:not([hidden])");
+  const [num, a, b, c] = (await snd.textContent("#code")).split("-");
+  const wrong = [num, a, b, c === "apple" ? "acid" : "apple"].join("-");   // right mailbox, wrong (valid) words
+  await rcv.click("#tab-recv");
+  await rcv.fill("#code-input", wrong);
+  await rcv.click("#recv-btn");
+  await rcv.waitForSelector("#status.bad", { timeout: 60000 });
+  await snd.waitForSelector("#status.bad", { timeout: 60000 });
+  const msg = await rcv.textContent("#status");
+  if (!/didn't match/.test(msg)) throw new Error(`wrong code: unexpected message ${msg}`);
+  console.log("ok - wrong code: both sides stop with \"codes didn't match\"");
+  await snd.context().close(); await rcv.context().close();
+}
+
+try {
+  await transfer("relay");
+  await transfer("webrtc");
+  await wrongCode();
+  if (errors.length) throw new Error(`page errors:\n${errors.join("\n")}`);
+  console.log("all browser tests passed");
+} catch (e) {
+  console.error("FAILED:", e.message);
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+}

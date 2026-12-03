@@ -19,7 +19,7 @@ Usage:
   handshake/STUN status.
 
 Flow (default, short codes):
-    1. Sender runs 'send', gets a short code like 482193-apple-river-ocean.
+    1. Sender runs 'send', gets a short code like 482193-apple-cactus-jungle.
     2. Sender shares the code out-of-band (chat, phone call, etc.).
     3. Receiver runs 'recv' and types the code.
     4. Both sides meet at the relay mailbox picked by the number, prove they
@@ -1623,7 +1623,7 @@ class RelaySocket:
 # Short codes: SPAKE2 password-authenticated key exchange  (the default)
 # ===============================================================================
 #
-# The sender gets a short code such as "482193-apple-river-ocean":
+# The sender gets a short code such as "482193-apple-cactus-jungle":
 #   - The number is a "nameplate". It only picks a mailbox on the relay so
 #     both sides meet in the same place; it is not secret.
 #   - The words are a short password (30 bits). SPAKE2 turns it into a strong
@@ -1685,7 +1685,7 @@ def make_pake_code() -> str:
 
 def parse_pake_code(code: str):
     """
-    "482193-apple-river-ocean" (dashes or spaces, any case) ->
+    "482193-apple-cactus-jungle" (dashes or spaces, any case) ->
     (nameplate, password_bytes). Returns None if this isn't a short code at
     all (so the caller can try the long formats). Raises ValueError if it
     looks like a short code but is malformed.
@@ -1695,7 +1695,7 @@ def parse_pake_code(code: str):
         return None
     if len(parts[0]) > 6 or len(parts) != 1 + PAKE_WORDS:
         raise ValueError(f"A short code is a number and {PAKE_WORDS} words, "
-                         f"like 482193-apple-river-ocean.")
+                         f"like 482193-apple-cactus-jungle.")
     for w in parts[1:]:
         if w not in _WORD_INDEX:
             raise ValueError(f"Unknown word: {w!r}")
@@ -3442,7 +3442,7 @@ def main():
         print("    python p2p.py send <file> [-6] [--relay] [--long-code] [--connect-timeout SECONDS] [--verbose]")
         print("    python p2p.py recv        [-6] [--relay] [--connect-timeout SECONDS] [--resume PARTIAL_FILE] [--verbose]")
         print()
-        print("  The sender gets a short code like 482193-apple-river-ocean; the receiver")
+        print("  The sender gets a short code like 482193-apple-cactus-jungle; the receiver")
         print("  types it in. Both sides meet briefly at the relay to verify the code")
         print("  (SPAKE2) and swap addresses, then the file goes directly peer-to-peer.")
         print()

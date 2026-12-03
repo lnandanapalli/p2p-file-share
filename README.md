@@ -39,7 +39,7 @@ To rebuild `p2p.ps1` after editing the engine: `python build/build.py` (it embed
 python p2p.py send photo.jpg
 ```
 
-You'll get a short code like `482193-apple-river-ocean`. Give it to the receiver over any channel -- text, a phone call, Discord, whatever. It's short enough to read out loud.
+You'll get a short code like `482193-apple-cactus-jungle`. Give it to the receiver over any channel -- text, a phone call, Discord, whatever. It's short enough to read out loud.
 
 By default, the app hides technical connection details like IP addresses and STUN/handshake status. Add `--verbose` if you want to see those details:
 
@@ -208,6 +208,19 @@ No `pip install`. No virtualenv. Just the one file.
 - **Single file only.** To send a directory, tar/zip it first.
 - **Manual resume only.** If the transfer drops, restart `recv` with the `--resume` command printed by the previous attempt. Resume depends on keeping the preserved partial/temp file.
 - **Non-standard crypto (fallback).** Without AES on both sides, the stream cipher is homebrew. It's built from solid primitives (SHA-256, HMAC, PBKDF2, DH) but the composition hasn't been formally analyzed. See the warning above.
+
+## Running the tests
+
+CI (`.github/workflows/ci.yml`) runs all of these on every push.
+
+```
+python -m unittest discover -s tests -v        # p2p.py unit tests + real transfers
+(cd relay && go test ./...)                     # relay
+(cd web && go test ./...)                       # web server
+node --test web/test/*.test.mjs                 # browser client modules
+```
+
+The transfer tests start real `send`/`recv` processes on this machine, with simulated packet loss and delay. They include `p2p.ps1` when `pwsh` is installed, and relay tests when Go and `openssl` are available (they build and run the real relay behind a local TLS front). `web/test/e2e.mjs` drives two Chromium pages through a full transfer with Playwright; see the `web` job in the workflow for how it is started.
 
 ## License
 

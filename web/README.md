@@ -2,7 +2,7 @@
 
 Send a file from one browser to another with a short code, nothing to install. This is a separate app from `p2p.py` / `p2p.ps1` (they don't talk to each other); it only shares the relay in `../relay`.
 
-1. The sender opens the page, picks a file, and gets a code like `482193-apple-river-ocean` (plus a **Copy link** button: the link opens the receive page with the code filled in).
+1. The sender opens the page, picks a file, and gets a code like `482193-apple-cactus-jungle` (plus a **Copy link** button: the link opens the receive page with the code filled in).
 2. The receiver opens the page, enters the code (or opens the link), and accepts the file.
 3. The file goes **directly between the two browsers** (WebRTC) when possible, otherwise **through the relay**. Either way it is end-to-end encrypted.
 

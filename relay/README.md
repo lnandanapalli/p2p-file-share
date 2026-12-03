@@ -1,6 +1,6 @@
 # p2p relay
 
-HTTPS relay for `p2p.py`. With the default short codes (`482193-apple-river-ocean`)
+HTTPS relay for `p2p.py`. With the default short codes (`482193-apple-cactus-jungle`)
 it is the meeting point: both sides find each other in a mailbox picked by the
 number, run SPAKE2 and swap their addresses there, then (in direct mode) leave.
 With `--relay` on either side the whole transfer goes through it. With

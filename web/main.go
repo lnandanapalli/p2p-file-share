@@ -100,20 +100,8 @@ func securityHeaders(h http.Header, relayOrigin string) {
 	h.Set("Strict-Transport-Security", "max-age=31536000")
 }
 
-func main() {
-	addr := os.Getenv("WEB_ADDR")
-	if addr == "" {
-		addr = ":8080"
-	}
-	relayURL, relayOrigin, err := relayFromEnv()
-	if err != nil {
-		log.Fatal(err)
-	}
-	files, err := loadSite(relayURL)
-	if err != nil {
-		log.Fatal(err)
-	}
-
+// newMux serves the site's files with security headers, plus /healthz.
+func newMux(files map[string]*file, relayOrigin string) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -142,6 +130,24 @@ func main() {
 		h.Set("Cache-Control", "no-cache")
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(f.body))
 	})
+	return mux
+}
+
+func main() {
+	addr := os.Getenv("WEB_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	relayURL, relayOrigin, err := relayFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
+	files, err := loadSite(relayURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	mux := newMux(files, relayOrigin)
 
 	srv := &http.Server{
 		Addr:              addr,

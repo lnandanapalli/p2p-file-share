@@ -1168,7 +1168,7 @@ namespace P2PShellV2
     // ========================================================================
     //
     // Same scheme as p2p.py. The sender gets a code such as
-    // "482193-apple-river-ocean": the number only picks a mailbox on the relay
+    // "482193-apple-cactus-jungle": the number only picks a mailbox on the relay
     // (not secret); the words are a short password that SPAKE2 (RFC 9382)
     // turns into a strong key. The relay can't brute-force it offline, and
     // a wrong guess aborts both sides. SPAKE2 runs in RFC 3526 group 14: 2
@@ -1213,7 +1213,7 @@ namespace P2PShellV2
             return string.Join("-", parts.ToArray());
         }
 
-        // "482193-apple-river-ocean" (dashes or spaces, any case). Returns false if
+        // "482193-apple-cactus-jungle" (dashes or spaces, any case). Returns false if
         // this isn't a short code at all (the caller then tries the long formats);
         // throws FormatException if it looks like one but is malformed.
         public static bool ParseCode(string code, out string nameplate, out byte[] password)
@@ -1223,7 +1223,7 @@ namespace P2PShellV2
             if (parts.Length == 0) return false;
             foreach (char ch in parts[0]) if (ch < '0' || ch > '9') return false;
             if (parts[0].Length > 6 || parts.Length != 1 + Words)
-                throw new FormatException("A short code is a number and " + Words + " words, like 482193-apple-river-ocean.");
+                throw new FormatException("A short code is a number and " + Words + " words, like 482193-apple-cactus-jungle.");
             for (int i = 1; i < parts.Length; i++)
                 if (!Codes.IsWord(parts[i])) throw new FormatException("Unknown word: '" + parts[i] + "'");
             nameplate = int.Parse(parts[0], CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
@@ -2456,7 +2456,7 @@ namespace P2PShellV2
             U.Line();
             U.Line("  Works with p2p.py on the other side (either side can be Python or PowerShell).");
             U.Line();
-            U.Line("  The sender gets a short code like 482193-apple-river-ocean; the receiver");
+            U.Line("  The sender gets a short code like 482193-apple-cactus-jungle; the receiver");
             U.Line("  types it in. Both sides meet briefly at the relay to verify the code");
             U.Line("  (SPAKE2) and swap addresses, then the file goes directly peer-to-peer.");
             U.Line();

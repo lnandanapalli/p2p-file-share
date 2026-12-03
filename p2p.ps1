@@ -236,6 +236,99 @@ namespace P2PShellV2
             return n.ToString("0.0", CultureInfo.InvariantCulture) + " TB";
         }
 
+        // ---- Browser-style save names (same rules as p2p.py) -----------------
+        // "file.zip" taken -> "file (1).zip", then "file (2).zip", ...
+        static readonly string[] MultiExts = { ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst" };
+
+        static void SplitExt(string name, out string root, out string ext)
+        {
+            string low = name.ToLowerInvariant();
+            foreach (string e in MultiExts)
+            {
+                if (low.EndsWith(e) && name.Length > e.Length)
+                {
+                    root = name.Substring(0, name.Length - e.Length);
+                    ext = name.Substring(name.Length - e.Length);
+                    return;
+                }
+            }
+            ext = Path.GetExtension(name);
+            root = name.Substring(0, name.Length - ext.Length);
+            if (root.Length == 0) { root = name; ext = ""; }   // ".bashrc" has no extension
+        }
+
+        public static IEnumerable<string> NumberedNames(string filename)
+        {
+            yield return filename;
+            string root, ext;
+            SplitExt(filename, out root, out ext);
+            for (int n = 1; n < 10000; n++)
+                yield return root + " (" + n.ToString(CultureInfo.InvariantCulture) + ")" + ext;
+        }
+
+        public static string FreeSaveName(string dir, string filename)
+        {
+            foreach (string name in NumberedNames(filename))
+            {
+                string p = Path.Combine(dir, name);
+                if (!File.Exists(p) && !Directory.Exists(p)) return name;
+            }
+            return null;
+        }
+
+        // Atomically claim the first free name with an empty placeholder.
+        public static string ReserveSavePath(string dir, string filename)
+        {
+            foreach (string name in NumberedNames(filename))
+            {
+                string p = Path.Combine(dir, name);
+                if (Directory.Exists(p)) continue;
+                try
+                {
+                    using (new FileStream(p, FileMode.CreateNew, FileAccess.Write)) { }
+                    return p;
+                }
+                catch (IOException) { if (!File.Exists(p)) throw; }
+            }
+            throw new IOException("no free name left for '" + filename + "'");
+        }
+
+        // Move the received file to its final name; never overwrite, never lose data.
+        // Returns the saved path, or null on failure (data left at tempPath).
+        public static string SaveReceived(string tempPath, string dir, string filename)
+        {
+            string savePath = null;
+            try
+            {
+                savePath = ReserveSavePath(dir, filename);
+                try { File.Replace(tempPath, savePath, null); }
+                catch (Exception)
+                {
+                    File.Delete(savePath);           // our empty placeholder
+                    File.Move(tempPath, savePath);
+                }
+            }
+            catch (Exception e)
+            {
+                if (savePath != null && File.Exists(tempPath))
+                {
+                    try { if (new FileInfo(savePath).Length == 0) File.Delete(savePath); } catch { }
+                }
+                Line("  Error saving file: " + e.Message);
+                Line("  The received data is in: " + tempPath);
+                return null;
+            }
+            if (Path.GetFileName(savePath) != filename)
+                Line("  '" + filename + "' already exists here, so it was saved as '" + Path.GetFileName(savePath) + "'.");
+            return savePath;
+        }
+
+        // One progress line, padded so a shorter update fully covers a longer one.
+        public static string ProgressText(long pct, long done, long total)
+        {
+            return ("\r  Progress: " + pct.ToString().PadLeft(3) + "%  (" + Fmt(done) + " / " + Fmt(total) + ")").PadRight(48);
+        }
+
         public static string Elapsed(int secs)
         {
             int m = secs / 60, s = secs % 60;
@@ -1576,7 +1669,7 @@ namespace P2PShellV2
         static void ProgressLine(long doneBytes, long total)
         {
             long pct = total > 0 ? Math.Min(100, doneBytes * 100 / total) : 100;
-            U.Out("\r  Progress: " + pct.ToString().PadLeft(3) + "%  (" + U.Fmt(doneBytes) + " / " + U.Fmt(total) + ")");
+            U.Out(U.ProgressText(pct, doneBytes, total));
         }
 
         // ---------------------------------------------------------------- send
@@ -1780,7 +1873,7 @@ namespace P2PShellV2
                 return false;
             }
 
-            U.Line("\r  Progress: 100%  (" + U.Fmt(filesize) + " / " + U.Fmt(filesize) + ")");
+            U.Line(U.ProgressText(100, filesize, filesize));
             if (!gotDoneAck)
                 U.Line("  Warning: receiver did not acknowledge completion (no DONEACK within " +
                        (int)Cfg.DoneTimeout + "s). The file was fully transferred but the receiver may still be processing.");
@@ -1989,6 +2082,12 @@ namespace P2PShellV2
                 }
 
                 U.Line("\n  Incoming file : " + filename + "  (" + U.Fmt(filesize) + ")");
+                if (resumePath == null)
+                {
+                    string planned = U.FreeSaveName(".", filename);
+                    if (planned != null && planned != filename)
+                        U.Line("  '" + filename + "' already exists here; it will be saved as '" + planned + "'.");
+                }
                 U.Out("  Accept this file? [y/N]: ");
                 string ans = App.ReadLine();
                 if (ans == null) { SendAbort(sock, c, addr, "CANCEL"); U.Line("\n  Cancelled."); return null; }
@@ -2167,7 +2266,7 @@ namespace P2PShellV2
                 return null;
             }
 
-            U.Line("\r  Progress: 100%  (" + U.Fmt(filesize) + " / " + U.Fmt(filesize) + ")");
+            U.Line(U.ProgressText(100, filesize, filesize));
 
             string actual;
             try { actual = FileSha256(working); }
@@ -2756,20 +2855,11 @@ namespace P2PShellV2
                     U.Line("  Done -- file received successfully!");
                     return 0;
                 }
-                if (File.Exists(savePath) || Directory.Exists(savePath))
-                {
-                    if (resumePath == null) { try { File.Delete(res.TempPath); } catch { } }
-                    U.Line("  Error: '" + savePath + "' already exists. Will not overwrite.");
-                    if (resumePath != null) U.Line("  The received data is in: " + res.TempPath);
-                    return 1;
-                }
-                try { File.Move(res.TempPath, savePath); }
-                catch (Exception e)
-                {
-                    U.Line("  Error saving file to '" + savePath + "': " + e.Message);
-                    U.Line("  The received data is in: " + res.TempPath);
-                    return 1;
-                }
+                // Like a browser download: never overwrite; take "name (1).ext",
+                // "name (2).ext", ... if the name is taken.
+                string saved = U.SaveReceived(res.TempPath, ".", res.FileName);
+                if (saved == null) return 1;
+                savePath = saved;
                 U.Line("  Saved: " + savePath);
                 U.Line("  Done -- file received successfully!");
                 return 0;

@@ -2071,9 +2071,7 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
             # ---- Progress display -------------------------------------------
             pct        = len(acked) * 100 // total_chunks
             done_bytes = min(len(acked) * CHUNK_SIZE, filesize)
-            sys.stdout.write(
-                f"\r  Progress: {pct:3d}%  ({_fmt(done_bytes)} / {_fmt(filesize)})"
-            )
+            sys.stdout.write(_progress_text(pct, done_bytes, filesize))
             sys.stdout.flush()
 
     except KeyboardInterrupt:
@@ -2117,7 +2115,7 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
         _send_abort_signal(sock, cipher, peer, "CANCEL")
         return False
 
-    print(f"\r  Progress: 100%  ({_fmt(filesize)} / {_fmt(filesize)})")
+    print(_progress_text(100, filesize, filesize))
     if not got_doneack:
         print("  Warning: receiver did not acknowledge completion "
               f"(no DONEACK within {DONE_TIMEOUT}s). "
@@ -2214,6 +2212,10 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 return None
 
             print(f"\n  Incoming file : {filename}  ({_fmt(filesize)})")
+            if resume_path is None:
+                planned = _free_save_name(".", filename)
+                if planned and planned != filename:
+                    print(f"  '{filename}' already exists here; it will be saved as '{planned}'.")
             try:
                 answer = input("  Accept this file? [y/N]: ").strip().lower()
             except (KeyboardInterrupt, EOFError):
@@ -2364,9 +2366,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
 
                 pct = len(received_seqs) * 100 // total_chunks
                 got = min(len(received_seqs) * CHUNK_SIZE, filesize)
-                sys.stdout.write(
-                    f"\r  Progress: {pct:3d}%  ({_fmt(got)} / {_fmt(filesize)})"
-                )
+                sys.stdout.write(_progress_text(pct, got, filesize))
                 sys.stdout.flush()
 
             elif ptype == T_DONE:
@@ -2415,7 +2415,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
         _partial_saved_msg(working_path)
         return None
 
-    print(f"\r  Progress: 100%  ({_fmt(filesize)} / {_fmt(filesize)})")
+    print(_progress_text(100, filesize, filesize))
 
     # ---- Verify end-to-end hash ---------------------------------------------
     sha = hashlib.sha256()
@@ -2454,6 +2454,86 @@ def _fmt(n):
             return f"{n:.1f} {u}" if u != "B" else f"{n} B"
         n /= 1024
     return f"{n:.1f} TB"
+
+
+def _progress_text(pct, done, total):
+    """One progress line, padded so a shorter update fully covers a longer one."""
+    return f"\r  Progress: {pct:3d}%  ({_fmt(done)} / {_fmt(total)})".ljust(48)
+
+
+# Multi-part extensions kept together when numbering, as browsers do:
+# "backup.tar.gz" -> "backup (1).tar.gz", not "backup.tar (1).gz".
+_MULTI_EXTS = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")
+
+
+def _split_ext(name):
+    low = name.lower()
+    for ext in _MULTI_EXTS:
+        if low.endswith(ext) and len(name) > len(ext):
+            return name[:-len(ext)], name[-len(ext):]
+    return os.path.splitext(name)
+
+
+def _numbered_names(filename):
+    """filename, then "name (1).ext", "name (2).ext", ... like a browser download."""
+    yield filename
+    root, ext = _split_ext(filename)
+    for n in range(1, 10000):
+        yield f"{root} ({n}){ext}"
+
+
+def _free_save_name(save_dir, filename):
+    """The name the file will be saved under if nothing changes before then."""
+    for name in _numbered_names(filename):
+        if not os.path.lexists(os.path.join(save_dir, name)):
+            return name
+    return None
+
+
+def _reserve_save_path(save_dir, filename):
+    """Atomically claim the first free browser-style name and return its path.
+
+    Creates an empty placeholder with O_EXCL, so two receivers (or another
+    program) can never be handed the same name.
+    """
+    for name in _numbered_names(filename):
+        path = os.path.join(save_dir, name)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return path
+    raise OSError(f"no free name left for '{filename}'")
+
+
+def _save_received(temp_path, save_dir, filename):
+    """Move the received file to its final name; never overwrite, never lose data.
+
+    Returns the saved path, or None on failure. On failure the received data
+    is left where it is and its real location is printed.
+    """
+    save_path = None
+    try:
+        save_path = _reserve_save_path(save_dir, filename)
+        try:
+            os.replace(temp_path, save_path)    # same folder: atomic rename
+        except OSError:
+            shutil.move(temp_path, save_path)   # other volume: copy + delete
+    except OSError as e:
+        if save_path and os.path.exists(temp_path):
+            try:
+                if os.path.getsize(save_path) == 0:
+                    os.unlink(save_path)        # drop our empty placeholder
+            except OSError:
+                pass
+        print(f"  Error saving file: {e}")
+        print(f"  The received data is in: {temp_path}")
+        return None
+    if os.path.basename(save_path) != filename:
+        print(f"  '{filename}' already exists here, so it was saved as "
+              f"'{os.path.basename(save_path)}'.")
+    return save_path
 
 
 def _partial_saved_msg(working_path):
@@ -3184,23 +3264,12 @@ def cmd_recv(connect_timeout=CONNECT_TIMEOUT, max_size=MAX_FILE_SIZE, resume_pat
         print("  Done -- file received successfully!")
         return
 
-    if os.path.exists(save_path):
-        if resume_path is None:
-            # Only delete temp if it's not the user's resume file
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-        print(f"  Error: '{save_path}' already exists. Will not overwrite.")
-        print(f"  The received data is in: {temp_path}")
+    # Like a browser download: never overwrite; take "name (1).ext",
+    # "name (2).ext", ... if the name is taken.
+    saved = _save_received(temp_path, save_dir, filename)
+    if saved is None:
         sys.exit(1)
-
-    try:
-        shutil.move(temp_path, save_path)
-    except OSError as e:
-        print(f"  Error saving file to '{save_path}': {e}")
-        print(f"  The received data is in: {temp_path}")
-        sys.exit(1)
+    save_path = saved
 
     print(f"  Saved: {save_path}")
     print("  Done -- file received successfully!")

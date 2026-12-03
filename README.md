@@ -122,7 +122,7 @@ With `--relay` the tool skips STUN and hole punching entirely and sends the same
 
 With `send --long-code --relay`, the old relay flow is used: one 13-word code, and both sides must pass `--relay`.
 
-The file saves to the current directory.
+The file saves to the current directory. If a file with that name is already there, nothing is overwritten: like a browser download, it is saved as `name (1).ext`, then `name (2).ext`, and so on, and the receiver is told the new name before accepting.
 
 ## How it works
 

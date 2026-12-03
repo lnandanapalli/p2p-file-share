@@ -61,13 +61,17 @@ namespace P2PShellV2
         };
 
         public const int    DirectChunkSize  = 1400;
-        public const int    DirectWindowSize = 32;
-        public const double DirectAckTimeout = 2.5;
+        public const int    DirectWindowSize = 32;      // starting window; grows with congestion control
+        public const int    MaxWindow        = 2048;    // largest direct-mode window (~2.8 MB in flight)
+        public const double DirectAckTimeout = 2.5;     // starting retransmit timeout; adapts to the round trip
+        public const double MinRto           = 0.25;
+        public const double MaxRto           = 8.0;
+        public const int    UdpBuffer        = 4 * 1024 * 1024;
 
         public const int    RelayChunkSize   = 32 * 1024;
         public const int    RelayWindowSize  = 96;
         public const double RelayAckTimeout  = 15.0;
-        public const int    RelayBatchBytes  = 2 * 1024 * 1024;
+        public const int    RelayBatchBytes  = 512 * 1024;   // small, so one POST finishes fast on a slow uplink
         public const double RelayMinPostGap  = 0.06;   // <= ~42 requests/s per peer (relay allows 50/IP)
         public const double RelayMinGetGap   = 0.04;
         public const double RelayCloseFlush  = 2.0;
@@ -76,13 +80,15 @@ namespace P2PShellV2
         public static int    WindowSize = DirectWindowSize;
         public static double AckTimeout = DirectAckTimeout;
 
-        public const int    MaxRetries       = 200;
         public const int    DefaultConnectTimeout = 3600;
         public const double PunchInterval    = 0.25;
         public const double DoneTimeout      = 120;
         public const double StallTimeout     = 300;
         public const long   MaxFileSize      = 1L << 40;   // 1 TB
         public const int    ResumeChunksPerBin = 18000;    // in 1400-byte chunks (~25 MB)
+        public const double ResumeHashRate   = 50.0 * 1024 * 1024;   // slowest disk we plan for (B/s)
+        public const double FinishQuiet      = 2.0;    // receiver: after DONE, leave once the sender is quiet
+        public const double FinishWait       = 30.0;   // receiver: all chunks in, wait this long for DONE
 
         public const string DefaultRelayHost = "relay.nlpdf.site";
         public static string RelayHost       = DefaultRelayHost;
@@ -321,6 +327,16 @@ namespace P2PShellV2
             if (Path.GetFileName(savePath) != filename)
                 Line("  '" + filename + "' already exists here, so it was saved as '" + Path.GetFileName(savePath) + "'.");
             return savePath;
+        }
+
+        // Text from the peer, made safe to print: no control characters (so no
+        // terminal escape sequences), at most 200 characters.
+        public static string Printable(string s)
+        {
+            if (s.Length > 200) s = s.Substring(0, 200);
+            StringBuilder sb = new StringBuilder(s.Length);
+            foreach (char ch in s) sb.Append(char.IsControl(ch) ? '?' : ch);
+            return sb.ToString();
         }
 
         // One progress line, padded so a shorter update fully covers a longer one.
@@ -826,7 +842,9 @@ namespace P2PShellV2
             // Windows: stop ICMP "port unreachable" from surfacing as
             // WSAECONNRESET (10054) on later receives. No-op elsewhere.
             try { S.IOControl(unchecked((int)0x9800000C), new byte[] { 0, 0, 0, 0 }, null); } catch { }
-            try { S.ReceiveBufferSize = 1 << 20; } catch { }
+            // Big buffers so a full send window isn't dropped by our own OS (best effort).
+            try { S.ReceiveBufferSize = Cfg.UdpBuffer; } catch { }
+            try { S.SendBufferSize = Cfg.UdpBuffer; } catch { }
             S.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
         }
 
@@ -943,6 +961,11 @@ namespace P2PShellV2
 
         readonly Thread sendThread;
         volatile bool closing;
+        // Random reader id: the relay lets only the first reader of a mailbox
+        // direction poll it, so nobody else who learns the token can drain it.
+        readonly string rid = U.Hex(U.Rand(16));
+        // Set if the relay says another client already reads our mailbox.
+        public volatile bool Conflict;
 
         public RelaySock(string token, string sendDir, string recvDir)
         {
@@ -1086,7 +1109,7 @@ namespace P2PShellV2
 
         void RecvLoop()
         {
-            string path = "/relay/" + token + "/" + recvDir + "/recv";
+            string path = "/relay/" + token + "/" + recvDir + "/recv?rid=" + rid;
             double lastGet = -1;
             try
             {
@@ -1113,7 +1136,13 @@ namespace P2PShellV2
                     if (status != 200)
                     {
                         double delay;
-                        if (status == 429 || status == 503)
+                        if (status == 409)
+                        {
+                            Conflict = true;
+                            delay = Cfg.RelayRetrySleep * 4;
+                            U.V("  [relay] mailbox is being read by another client (HTTP 409)");
+                        }
+                        else if (status == 429 || status == 503)
                         {
                             delay = Backoff(ra);
                             U.V("  [relay] recv throttled (HTTP " + status + "), backing off " +
@@ -1139,7 +1168,7 @@ namespace P2PShellV2
     // ========================================================================
     //
     // Same scheme as p2p.py. The sender gets a code such as
-    // "4821-apple-river-ocean": the number only picks a mailbox on the relay
+    // "482193-apple-river-ocean": the number only picks a mailbox on the relay
     // (not secret); the words are a short password that SPAKE2 (RFC 9382)
     // turns into a strong key. The relay can't brute-force it offline, and
     // a wrong guess aborts both sides. SPAKE2 runs in RFC 3526 group 14: 2
@@ -1147,6 +1176,8 @@ namespace P2PShellV2
     // into it (hash, then square). In direct mode the two sides then swap
     // their addresses, encrypted under the new key, and leave the relay.
     internal class PakeMismatchException : Exception { }
+    // The relay says another client is already reading this code's mailbox.
+    internal class MailboxBusyException : Exception { }
 
     internal static class Pake
     {
@@ -1175,12 +1206,14 @@ namespace P2PShellV2
         public static string MakeCode()
         {
             List<string> parts = new List<string>();
-            parts.Add((1000 + (int)RandBelow(9000)).ToString(CultureInfo.InvariantCulture));
+            // Six digits: 900,000 mailboxes, so strangers' codes practically
+            // never collide and nobody can cheaply sweep every mailbox.
+            parts.Add((100000 + (int)RandBelow(900000)).ToString(CultureInfo.InvariantCulture));
             for (int i = 0; i < Words; i++) parts.Add(Codes.List[(int)RandBelow(Codes.List.Length)]);
             return string.Join("-", parts.ToArray());
         }
 
-        // "4821-apple-river-ocean" (dashes or spaces, any case). Returns false if
+        // "482193-apple-river-ocean" (dashes or spaces, any case). Returns false if
         // this isn't a short code at all (the caller then tries the long formats);
         // throws FormatException if it looks like one but is malformed.
         public static bool ParseCode(string code, out string nameplate, out byte[] password)
@@ -1190,7 +1223,7 @@ namespace P2PShellV2
             if (parts.Length == 0) return false;
             foreach (char ch in parts[0]) if (ch < '0' || ch > '9') return false;
             if (parts[0].Length > 6 || parts.Length != 1 + Words)
-                throw new FormatException("A short code is a number and " + Words + " words, like 4821-apple-river-ocean.");
+                throw new FormatException("A short code is a number and " + Words + " words, like 482193-apple-river-ocean.");
             for (int i = 1; i < parts.Length; i++)
                 if (!Codes.IsWord(parts[i])) throw new FormatException("Unknown word: '" + parts[i] + "'");
             nameplate = int.Parse(parts[0], CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
@@ -1337,6 +1370,7 @@ namespace P2PShellV2
             while (U.Now() - start < timeout)
             {
                 U.CheckCancel();
+                if (sock.Conflict) throw new MailboxBusyException();
                 double now = U.Now();
                 if (now - lastSend >= Pake.Resend) { Send(elemPkt, confPkt); lastSend = now; }
                 int elapsed = (int)(now - start);
@@ -1639,7 +1673,23 @@ namespace P2PShellV2
             public void Set(long i) { b[i >> 3] |= (byte)(1 << (int)(i & 7)); }
         }
 
+        // Answers already computed during this resume negotiation: the sender
+        // gets repeated questions (re-asks while it was still hashing), and
+        // those should cost nothing the second time.
+        static readonly Dictionary<string, string> prefixCache = new Dictionary<string, string>();
+
         public static string PrefixSha256Chunks(string path, long nChunks)
+        {
+            FileInfo fi = new FileInfo(path);
+            string key = fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + nChunks * Cfg.ChunkSize;
+            string hit;
+            if (prefixCache.TryGetValue(key, out hit)) return hit;
+            string res = PrefixSha256Uncached(path, nChunks);
+            prefixCache[key] = res;
+            return res;
+        }
+
+        static string PrefixSha256Uncached(string path, long nChunks)
         {
             using (SHA256 h = U.NewSha())
             using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -1751,8 +1801,8 @@ namespace P2PShellV2
             Bits ackedBits = new Bits(total);
             long ackedCount = 0;
             Dictionary<long, byte[]> cache = new Dictionary<long, byte[]>();
-            Dictionary<long, double> sentTime = new Dictionary<long, double>();
-            Dictionary<long, int> retries = new Dictionary<long, int>();
+            Dictionary<long, double> sentTime = new Dictionary<long, double>();   // in flight -> last send
+            HashSet<long> resent = new HashSet<long>();                           // in flight, sent twice+
             long nextSeq = 0;
             if (resumeSeq > 0)
             {
@@ -1763,6 +1813,17 @@ namespace P2PShellV2
                 U.Line("  Skipping " + resumeSeq + " already-received chunks (" +
                        U.Fmt(Math.Min(resumeSeq * Cfg.ChunkSize, filesize)) + " already at receiver).");
             }
+
+            // Congestion control (direct mode): slow start + additive increase,
+            // shrink to 70% on loss (like CUBIC's backoff), retransmit timeout
+            // from the measured round trip (RFC 6298), and RACK-style fast loss
+            // detection. The relay path is TCP underneath, so there the window
+            // and timeout stay fixed. Same algorithm as p2p.py.
+            bool adaptive = !Cfg.UseRelay;
+            double cwnd = Cfg.WindowSize;
+            double ssthresh = adaptive ? Cfg.MaxWindow : Cfg.WindowSize;
+            int maxWin = adaptive ? Cfg.MaxWindow : Cfg.WindowSize;
+            double rto = Cfg.AckTimeout, srtt = -1, rttvar = 0, lastCut = 0, rackXmit = 0;
 
             long lastAckedCount = ackedCount;
             double lastProgressT = -1, lastDraw = 0;
@@ -1781,46 +1842,68 @@ namespace P2PShellV2
                         return false;
                     }
 
-                    while (nextSeq < total && (nextSeq - ackedCount) < Cfg.WindowSize)
+                    while (nextSeq < total && sentTime.Count < (int)cwnd)
                     {
                         SendData(sock, peer, c, nextSeq, GetChunk(fh, cache, nextSeq));
                         sentTime[nextSeq] = now;
-                        if (!retries.ContainsKey(nextSeq)) retries[nextSeq] = 0;
                         if (lastProgressT < 0) lastProgressT = now;
                         nextSeq++;
                     }
 
+                    bool lost = false, timerFired = false;
+                    double reoWnd = srtt > 0 ? srtt / 4 : 0;
                     List<long> keys = new List<long>(sentTime.Keys);
                     foreach (long seq in keys)
                     {
-                        if (ackedBits.Get(seq)) { sentTime.Remove(seq); retries.Remove(seq); continue; }
-                        if (now - sentTime[seq] > Cfg.AckTimeout)
+                        double t = sentTime[seq], late = now - t;
+                        if (late > rto) timerFired = true;
+                        if (late > rto || (adaptive && srtt > 0 && t < rackXmit - reoWnd && late > srtt + reoWnd))
                         {
-                            retries[seq]++;
-                            if (retries[seq] > Cfg.MaxRetries)
-                            {
-                                U.Line("\n  Chunk " + seq + " hit the retry limit (" + Cfg.MaxRetries +
-                                       " attempts). Network may be too lossy or receiver disconnected.");
-                                return false;
-                            }
+                            lost = true;
+                            resent.Add(seq);
                             SendData(sock, peer, c, seq, GetChunk(fh, cache, seq));
                             sentTime[seq] = now;
                         }
                     }
+                    if (lost && adaptive && now - lastCut > (srtt > 0 ? srtt : rto))
+                    {
+                        lastCut = now;
+                        ssthresh = Math.Max(cwnd * 0.7, 16.0);
+                        cwnd = ssthresh;
+                        if (timerFired) rto = Math.Min(rto * 2, Cfg.MaxRto);   // nothing got through: back off
+                    }
 
                     byte[] raw; IPEndPoint from;
-                    while (sock.Recv(0.01, out raw, out from))
+                    while (sock.Recv(0.005, out raw, out from))
                     {
                         byte pt; byte[] pl;
                         if (!c.Decrypt(raw, out pt, out pl)) continue;
                         if (pt == Cfg.T_ACK && pl.Length >= 4)
                         {
                             uint a = U.RdBE32(pl, 0);
-                            if (a != 0xFFFFFFFF && a < total && !ackedBits.Get(a))
+                            if (a == 0xFFFFFFFF || a >= total || ackedBits.Get(a)) continue;
+                            ackedBits.Set(a); ackedCount++;
+                            cache.Remove(a);
+                            double tSent;
+                            if (sentTime.TryGetValue(a, out tSent))
                             {
-                                ackedBits.Set(a); ackedCount++;
-                                cache.Remove(a);
+                                sentTime.Remove(a);
+                                if (tSent > rackXmit) rackXmit = tSent;
+                                if (resent.Contains(a)) resent.Remove(a);
+                                else if (adaptive)
+                                {
+                                    double sample = U.Now() - tSent;
+                                    if (srtt < 0) { srtt = sample; rttvar = sample / 2; }
+                                    else
+                                    {
+                                        rttvar = 0.75 * rttvar + 0.25 * Math.Abs(srtt - sample);
+                                        srtt = 0.875 * srtt + 0.125 * sample;
+                                    }
+                                    rto = Math.Min(Math.Max(srtt + 4 * rttvar, Cfg.MinRto), Cfg.MaxRto);
+                                }
                             }
+                            cwnd += cwnd < ssthresh ? 1.0 : 1.0 / cwnd;
+                            if (cwnd > maxWin) cwnd = maxWin;
                         }
                         else if (pt == Cfg.T_ABORT)
                         {
@@ -1918,16 +2001,51 @@ namespace P2PShellV2
             U.Line("  To resume:          " + ResumeCommand(workingPath));
         }
 
+        // Our DONEACK can be lost too: keep answering a repeated DONE until the
+        // sender has been quiet for FinishQuiet seconds (at most DoneTimeout).
+        static void LingerAfterDone(IPktSock sock, Cipher c, IPEndPoint peer)
+        {
+            double quietSince = U.Now(), end = quietSince + Cfg.DoneTimeout;
+            while (U.Now() < end && U.Now() - quietSince < Cfg.FinishQuiet)
+            {
+                byte[] raw; IPEndPoint addr;
+                if (!sock.Recv(0.25, out raw, out addr)) continue;
+                byte pt; byte[] pl;
+                if (!Net.SameAddr(addr, peer) || !c.Decrypt(raw, out pt, out pl)) continue;
+                quietSince = U.Now();
+                if (pt == Cfg.T_DONE)
+                    sock.SendTo(c.Encrypt(Cfg.T_DONEACK, Encoding.ASCII.GetBytes("OK")), addr);
+            }
+        }
+
+        static readonly string[] WinReserved = {
+            "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9" };
+
+        // The sender's file name, safe to create on any OS (same rules as
+        // p2p.py): last path component only; control characters and the
+        // characters Windows forbids become '_'; no trailing dots or spaces;
+        // Windows device names get a '_' prefix; at most 200 characters.
         static string SafeFileName(string raw)
         {
             int cut = Math.Max(raw.LastIndexOf('/'), raw.LastIndexOf('\\'));
             string name = cut >= 0 ? raw.Substring(cut + 1) : raw;
-            // Windows rejects some characters that are fine on Linux/macOS (e.g. ':' '?' '*').
             StringBuilder sb = new StringBuilder();
             char[] bad = { '<', '>', ':', '"', '/', '\\', '|', '?', '*' };
             foreach (char ch in name)
-                sb.Append((ch < 32 || Array.IndexOf(bad, ch) >= 0) ? '_' : ch);
-            return sb.ToString().TrimEnd(' ');
+                sb.Append((ch < 32 || ch == 127 || Array.IndexOf(bad, ch) >= 0) ? '_' : ch);
+            name = sb.ToString().TrimEnd(' ', '.');
+            int dot = name.IndexOf('.');
+            string stem = (dot >= 0 ? name.Substring(0, dot) : name).ToUpperInvariant();
+            if (Array.IndexOf(WinReserved, stem) >= 0) name = "_" + name;
+            if (name.Length > 200)
+            {
+                string ext = Path.GetExtension(name);
+                if (ext.Length > 20) ext = ext.Substring(0, 20);
+                name = name.Substring(0, 200 - ext.Length) + ext;
+            }
+            return name;
         }
 
         static string NewTempPath()
@@ -1955,10 +2073,14 @@ namespace P2PShellV2
                 // 1 = match, 0 = mismatch, -1 = no sender response
                 byte[] req = U.BE64((ulong)n);
                 byte[] senderSha = null;
-                for (int i = 0; i < 5 && senderSha == null; i++)
+                // The sender hashes up to n chunks of its file before it can
+                // answer, so the wait scales with that size (at a slow-disk
+                // rate) instead of a fixed 40 s that big files exceeded.
+                double deadline = U.Now() + 40 + (double)n * Cfg.ChunkSize / Cfg.ResumeHashRate;
+                while (senderSha == null && U.Now() < deadline)
                 {
                     sock.SendTo(c.Encrypt(Cfg.T_HASHQ, req), peer);
-                    byte[] pl = RecvTyped(sock, c, peer, Cfg.T_HASHR, 8.0);
+                    byte[] pl = RecvTyped(sock, c, peer, Cfg.T_HASHR, Math.Min(8.0, Math.Max(deadline - U.Now(), 0.1)));
                     if (pl != null && pl.Length >= 40 && U.RdBE64(pl, 0) == (ulong)n) senderSha = U.Slice(pl, 8, 32);
                 }
                 if (senderSha == null) return -1;
@@ -2041,7 +2163,7 @@ namespace P2PShellV2
                 if (!c.Decrypt(raw, out pt, out pl)) continue;
                 if (pt == Cfg.T_ABORT)
                 {
-                    string reason = pl.Length > 0 ? Encoding.UTF8.GetString(pl, 0, Math.Min(200, pl.Length)) : "ABORT";
+                    string reason = pl.Length > 0 ? U.Printable(Encoding.UTF8.GetString(pl)) : "ABORT";
                     U.Line("\n  Sender cancelled before transfer started (" + reason + ").");
                     return null;
                 }
@@ -2058,7 +2180,8 @@ namespace P2PShellV2
                 filename = SafeFileName(rawName);
                 if (filename.Length == 0 || filename.StartsWith("."))
                 {
-                    U.Line("\n  Sender provided an invalid filename: '" + rawName + "'");
+                    U.Line("\n  Sender provided an invalid filename: '" + U.Printable(rawName) + "'");
+                    SendAbort(sock, c, addr, "NAME");
                     return null;
                 }
                 filesize = (long)oSize;
@@ -2178,11 +2301,16 @@ namespace P2PShellV2
 
             try
             {
-                while (gotCount < total || !done)
+                // Leave only once every chunk is in AND the sender has said DONE.
+                // Leaving as soon as the last chunk arrived meant a lost final
+                // ACK left the sender resending into a closed port until it
+                // reported a failure for a transfer that actually worked.
+                while (!(gotCount >= total && done))
                 {
                     U.CheckCancel();
-                    if (U.Now() - lastRecvT > Cfg.StallTimeout)
+                    if (U.Now() - lastRecvT > (gotCount >= total ? Cfg.FinishWait : Cfg.StallTimeout))
                     {
+                        if (gotCount >= total) break;   // everything is here; the sender never said DONE
                         U.Line("\n  Transfer stalled -- no data received for " + (int)Cfg.StallTimeout +
                                "s. Sender may have disconnected.");
                         SendAbort(sock, c, peer, "STALL");
@@ -2190,16 +2318,10 @@ namespace P2PShellV2
                         return null;
                     }
                     byte[] raw; IPEndPoint addr;
-                    if (!sock.Recv(0.25, out raw, out addr))
-                    {
-                        if (gotCount >= total && U.Now() - lastRecvT > 2.0) break;   // have everything, missed DONE
-                        continue;
-                    }
-                    bool fromPeer = Net.SameAddr(addr, peer);
-                    if (fromPeer) lastRecvT = U.Now();
+                    if (!sock.Recv(0.25, out raw, out addr)) continue;
                     byte pt; byte[] pl;
-                    if (!c.Decrypt(raw, out pt, out pl)) continue;
-                    if (!fromPeer) continue;
+                    if (!Net.SameAddr(addr, peer) || !c.Decrypt(raw, out pt, out pl)) continue;
+                    lastRecvT = U.Now();
 
                     if (pt == Cfg.T_DATA && pl.Length > 4)
                     {
@@ -2232,7 +2354,6 @@ namespace P2PShellV2
                     {
                         sock.SendTo(c.Encrypt(Cfg.T_DONEACK, Encoding.ASCII.GetBytes("OK")), addr);
                         done = true;
-                        if (gotCount >= total) break;
                     }
                     else if (pt == Cfg.T_META)
                     {
@@ -2241,7 +2362,7 @@ namespace P2PShellV2
                     }
                     else if (pt == Cfg.T_ABORT)
                     {
-                        string reason = pl.Length > 0 ? Encoding.UTF8.GetString(pl, 0, Math.Min(200, pl.Length)) : "ABORT";
+                        string reason = pl.Length > 0 ? U.Printable(Encoding.UTF8.GetString(pl)) : "ABORT";
                         U.Line("\n  Sender cancelled the transfer (" + reason + ").");
                         tmp.Close(); PartialSaved(working);
                         return null;
@@ -2249,6 +2370,7 @@ namespace P2PShellV2
                 }
                 tmp.SetLength(filesize);
                 tmp.Close();
+                if (done) LingerAfterDone(sock, c, peer);
             }
             catch (CancelledException)
             {
@@ -2334,7 +2456,7 @@ namespace P2PShellV2
             U.Line();
             U.Line("  Works with p2p.py on the other side (either side can be Python or PowerShell).");
             U.Line();
-            U.Line("  The sender gets a short code like 4821-apple-river-ocean; the receiver");
+            U.Line("  The sender gets a short code like 482193-apple-river-ocean; the receiver");
             U.Line("  types it in. Both sides meet briefly at the relay to verify the code");
             U.Line("  (SPAKE2) and swap addresses, then the file goes directly peer-to-peer.");
             U.Line();
@@ -2509,6 +2631,12 @@ namespace P2PShellV2
                     U.Line("\n  Error: the codes didn't match.");
                     U.Line("  Check the code for typos. Each code allows only one attempt, so the");
                     U.Line("  sender has to run 'send' again for a new code.");
+                    throw new ExitException(1);
+                }
+                catch (MailboxBusyException)
+                {
+                    U.Line("\n  Error: someone else is already using this code.");
+                    U.Line("  The sender has to run 'send' again for a new code.");
                     throw new ExitException(1);
                 }
                 if (peerFlags < 0) { U.Line("  Timed out: the " + other + " never showed up."); throw new ExitException(1); }
@@ -2875,7 +3003,17 @@ namespace P2PShellV2
 
 '@
 
-if (-not ('P2PShellV2.App' -as [type])) {
+# Add-Type can't replace a type that is already loaded in this PowerShell
+# session, so an updated script run in the same window would silently keep the
+# old engine. Name the namespace after a hash of the source instead: a changed
+# engine gets a new name and is compiled fresh.
+$engineHash = [BitConverter]::ToString(
+    [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($P2PEngineSource))
+).Replace('-', '').Substring(0, 12)
+$engineNs = "P2PShell_$engineHash"
+$P2PEngineSource = $P2PEngineSource.Replace('namespace P2PShellV2', "namespace $engineNs")
+
+if (-not ("$engineNs.App" -as [type])) {
     $addTypeArgs = @{
         TypeDefinition = $P2PEngineSource
         Language       = 'CSharp'
@@ -2907,5 +3045,5 @@ if (-not ('P2PShellV2.App' -as [type])) {
 [Environment]::CurrentDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 
 $argv = [string[]]@($args | ForEach-Object { "$_" })
-$code = [P2PShellV2.App]::Run($argv, $PSScriptRoot)
+$code = ("$engineNs.App" -as [type])::Run($argv, $PSScriptRoot)
 exit $code

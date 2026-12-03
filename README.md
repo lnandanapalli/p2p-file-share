@@ -39,7 +39,7 @@ To rebuild `p2p.ps1` after editing the engine: `python build/build.py` (it embed
 python p2p.py send photo.jpg
 ```
 
-You'll get a short code like `4821-apple-river-ocean`. Give it to the receiver over any channel -- text, a phone call, Discord, whatever. It's short enough to read out loud.
+You'll get a short code like `482193-apple-river-ocean`. Give it to the receiver over any channel -- text, a phone call, Discord, whatever. It's short enough to read out loud.
 
 By default, the app hides technical connection details like IP addresses and STUN/handshake status. Add `--verbose` if you want to see those details:
 
@@ -58,7 +58,7 @@ Type the sender's code when prompted (dashes or spaces, any case). There is noth
 
 A code works **once**: if it is mistyped, both sides stop with "the codes didn't match", and the sender runs `send` again for a new code.
 
-**How short codes work:** the number picks a mailbox on the relay so both sides can find each other; it isn't secret. The words are a password, and the two sides prove to each other that they know it with SPAKE2, a PAKE (password-authenticated key exchange). This turns the short password into a strong encryption key, and nobody watching the network or running the relay can brute-force it offline. An attacker who knows the number gets one live guess, about 1 in a billion. In direct mode, both sides then swap their addresses (encrypted) through the mailbox and leave the relay, and **the file itself goes directly peer-to-peer**.
+**How short codes work:** the number picks a mailbox on the relay so both sides can find each other; it isn't secret. The words are a password, and the two sides prove to each other that they know it with SPAKE2, a PAKE (password-authenticated key exchange). This turns the short password into a strong encryption key, and nobody watching the network or running the relay can brute-force it offline. An attacker who knows the number gets one live guess, about 1 in a billion. The number has six digits (900,000 mailboxes), and the relay lets only the first client that reads a mailbox keep reading it, so a stranger can't quietly swallow your messages either. In direct mode, both sides then swap their addresses (encrypted) through the mailbox and leave the relay, and **the file itself goes directly peer-to-peer**.
 
 **Old long codes (`--long-code`):** if you don't want the relay involved at all, the sender can use `send --long-code`. That brings back the original flow: a long send code (36 words for IPv4, 55 for IPv6) that carries the sender's address, and a recv code (23 / 42 words) that the receiver pastes back to the sender. Nothing ever contacts the relay in that mode. The receiver needs no flag; `recv` detects which kind of code was pasted.
 
@@ -132,8 +132,9 @@ The file saves to the current directory. If a file with that name is already the
 4. Both sides simultaneously send UDP packets to each other's public and local addresses until one gets through (hole punching), and an ephemeral Diffie-Hellman key exchange happens during the punch. With IPv6, there is no NAT, so this step completes more reliably.
 5. The sender's metadata (filename, file size, hash) is sent to the receiver.
 6. The receiver sees the filename and file size, then accepts or declines the transfer.
-7. If accepted, the file is sent over a reliable transport layer (selective-repeat ARQ with windowed retransmission) on top of UDP.
-8. Everything on the wire is encrypted and authenticated per-packet.
+7. If accepted, the file is sent over a reliable transport layer on top of UDP: selective-repeat ARQ with congestion control (slow start, then additive increase; the window shrinks on loss), a retransmit timeout measured from the actual round trip, and fast loss detection (a packet is resent as soon as later ones are acknowledged, instead of waiting out the timeout).
+8. The receiver stays until the sender confirms the end of the transfer, so a lost final acknowledgement can't make the sender report a failure for a file that arrived.
+9. Everything on the wire is encrypted and authenticated per-packet.
 
 If the receiver declines the transfer, both sides are notified and the connection closes gracefully. The sender can then cancel and start a new transfer to a different receiver.
 
@@ -179,12 +180,12 @@ With `--long-code`, the shared secret (128 bits, from `secrets.token_bytes`) tra
 |---|---|
 | Max file size | 1 TB |
 | Chunk size | 1400 bytes (fits typical MTU) |
-| Send window | 32 packets |
-| ACK timeout | 2.5 seconds |
+| Send window | starts at 32 packets, grows up to 2048 (~2.8 MB in flight) with congestion control |
+| Retransmit timeout | starts at 2.5 seconds, then follows the measured round trip (0.25 to 8 seconds) |
+| Relay mode | 32 KB chunks, 96-packet window, batches of up to 512 KB per request |
 | Connection timeout | 3600 seconds (1 hour)* |
 | Done handshake timeout | 120 seconds |
 | Stall timeout | 300 seconds |
-| Per-packet retries | 200 |
 
 *Covers hole-punch, code exchange, and handshake phases. Override with `--connect-timeout`.
 

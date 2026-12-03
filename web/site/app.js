@@ -150,13 +150,14 @@ function pickFile(file) {
 }
 
 async function copy(text, btn, label) {
+  const span = btn.querySelector("span") || btn;    // keep the icon, swap the words
   try {
     await navigator.clipboard.writeText(text);
-    btn.textContent = "Copied";
+    span.textContent = "Copied";
   } catch {
-    btn.textContent = "Copy failed";
+    span.textContent = "Copy failed";
   }
-  setTimeout(() => (btn.textContent = label), 1500);
+  setTimeout(() => (span.textContent = label), 1500);
 }
 
 $("file").onchange = (e) => pickFile(e.target.files[0]);
@@ -281,7 +282,9 @@ if (!window.isSecureContext || !crypto.subtle) {
   $("recv-btn").disabled = true;
 } else if (location.hash.length > 1) {
   // Opened from a share link: fill in the code, then drop it from the address bar.
-  $("code-input").value = decodeURIComponent(location.hash.slice(1));
+  let code = location.hash.slice(1);
+  try { code = decodeURIComponent(code); } catch { /* a malformed link: use it as typed */ }
+  $("code-input").value = code;
   history.replaceState(null, "", location.pathname + location.search);
   showTab("recv");
   $("recv-btn").focus();

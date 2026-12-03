@@ -1,6 +1,6 @@
 # p2p relay
 
-HTTPS relay for `p2p.py`. With the default short codes (`4821-apple-river-ocean`)
+HTTPS relay for `p2p.py`. With the default short codes (`482193-apple-river-ocean`)
 it is the meeting point: both sides find each other in a mailbox picked by the
 number, run SPAKE2 and swap their addresses there, then (in direct mode) leave.
 With `--relay` on either side the whole transfer goes through it. With
@@ -27,7 +27,14 @@ connects over HTTPS, so put TLS in front of it (Azure App Service does this).
   The relay logs a warning if most requests have no valid `X-Client-IP`.
 - **Limits** (constants at the top of `main.go`): 2000 sessions, 512 MiB queued
   in total, 50 req/s per IP, 1 new session per 5 s per IP, 8 concurrent
-  long-polls per IP.
+  long-polls per IP. A request body may take up to 90 s to arrive, so slow
+  uplinks still get their (512 KB) batches through.
+- **Mailbox readers.** Reading a mailbox drains it, so each client sends a
+  random reader id (`?rid=`). The first id to poll a direction owns it; any
+  other reader gets `409 Conflict`. Short-code mailboxes come from a public
+  6-digit number, so without this anyone could swallow the handshake meant
+  for the real peer. Old clients without an id can still read a direction
+  nobody has claimed.
 - **Browser client** (`web/`): it calls the relay from the page's own origin,
   so the relay sends CORS headers for the origins in `RELAY_ALLOWED_ORIGINS`
   (comma-separated, default `https://share.nlpdf.site`). The CLI clients send

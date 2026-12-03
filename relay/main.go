@@ -214,6 +214,13 @@ type direction struct {
 	bytes   int
 	closed  bool // set when the session is swept; nothing more may be queued
 
+	// reader is the reader id (?rid=) of the first client that polled this
+	// direction with one. Reads drain the queue, so without this anyone who
+	// learned a token (short-code mailbox tokens come from a 6-digit number)
+	// could swallow messages meant for the real peer. Once a reader has
+	// claimed a direction, polls with any other id, or with none, get 409.
+	reader string
+
 	// notify is a doorbell for waiting /recv polls. Buffer of 1: a ring
 	// that happens while nobody is waiting is remembered (so it can't be
 	// missed), and repeated rings collapse into one.
@@ -257,6 +264,19 @@ func (d *direction) push(packets [][]byte) bool {
 	d.bytes += added
 	d.wake()
 	return true
+}
+
+// claim reports whether a poll with reader id rid may read this direction.
+// The first non-empty rid claims it. An empty rid (clients from before reader
+// ids) may read only while nobody has claimed it.
+func (d *direction) claim(rid string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.reader == "" {
+		d.reader = rid
+		return true
+	}
+	return rid == d.reader
 }
 
 // drain removes and returns everything currently queued, or nil if empty.
@@ -466,6 +486,9 @@ func cors(w http.ResponseWriter, r *http.Request) bool {
 // opaque bearer credential and does no verification beyond shape.
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
 
+// ridPattern constrains reader ids (random hex chosen by each client).
+var ridPattern = regexp.MustCompile(`^[0-9a-f]{16,64}$`)
+
 func pickDirection(s *session, dir string) *direction {
 	switch dir {
 	case "s2r":
@@ -517,6 +540,11 @@ func relayHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	rid := r.URL.Query().Get("rid")
+	if rid != "" && !ridPattern.MatchString(rid) {
+		http.Error(w, "bad reader id", http.StatusBadRequest)
+		return
+	}
 
 	// 3. Only now find or create the session (subject to caps/limits).
 	s, status := getSession(token, ip)
@@ -534,6 +562,12 @@ func relayHandler(w http.ResponseWriter, r *http.Request) {
 
 	if isSend {
 		handleSend(w, r, d)
+		return
+	}
+
+	// Only the reader that claimed this direction may drain it.
+	if !d.claim(rid) {
+		http.Error(w, "mailbox is being read by another client", http.StatusConflict)
 		return
 	}
 
@@ -636,10 +670,10 @@ func main() {
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		// Bounds how long a client may dribble a request body. This also
-		// guarantees a POST finishes (or is dropped) well inside the
-		// session idle TTL.
-		ReadTimeout: 30 * time.Second,
+		// Bounds how long a client may dribble a request body, and keeps a
+		// POST well inside the session idle TTL. Generous enough that a
+		// client's 512 KB batch gets through even a ~0.1 Mbps uplink.
+		ReadTimeout: 90 * time.Second,
 		// No global WriteTimeout: /recv intentionally holds the
 		// connection open up to longPollTimeout. Per-handler deadlines
 		// are enforced in handleRecv itself.

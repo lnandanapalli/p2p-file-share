@@ -4,157 +4,190 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Share a file</title>
-<meta name="description" content="Send a file to anyone with a short code. End-to-end encrypted.">
-<style>
-  :root {
-    --bg: #f4f5f7; --card: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dde1e8;
-    --accent: #2457d6; --accent-text: #ffffff; --soft: #eef2fd; --ok: #1d7a46; --bad: #b42318;
-    --code-bg: #f6f7f9;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #12151b; --card: #1b1f27; --text: #e6e9ef; --muted: #9aa3b2; --line: #2d333e;
-      --accent: #6d95ff; --accent-text: #0d1220; --soft: #222a3a; --ok: #5ccf8c; --bad: #ff8a80;
-      --code-bg: #141821;
-    }
-  }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; }
-  body {
-    background: var(--bg); color: var(--text);
-    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
-    padding: 32px 16px;
-  }
-  main {
-    width: 100%; max-width: 520px; background: var(--card);
-    border: 1px solid var(--line); border-radius: 14px; padding: 28px;
-  }
-  h1 { font-size: 1.5rem; margin: 0 0 4px; }
-  .sub { color: var(--muted); margin: 0 0 22px; font-size: .95rem; }
-  .tabs { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 10px; margin-bottom: 22px; }
-  .tabs button {
-    flex: 1; border: 0; background: transparent; color: var(--muted); font: inherit; font-weight: 600;
-    padding: 8px; border-radius: 7px; cursor: pointer;
-  }
-  .tabs button[aria-selected="true"] { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
-  .tabs button:disabled { cursor: default; opacity: 1; }
-  a { color: var(--accent); }
-  .drop {
-    display: block; border: 2px dashed var(--line); border-radius: 12px; padding: 34px 16px;
-    text-align: center; cursor: pointer; color: var(--muted); transition: border-color .15s, background .15s;
-  }
-  .drop strong { color: var(--accent); }
-  .drop:hover, .drop.over { border-color: var(--accent); background: var(--soft); }
-  .opt { display: flex; gap: 8px; align-items: flex-start; margin-top: 14px; color: var(--muted); font-size: .9rem; }
-  .opt input { margin-top: 4px; }
-  button.primary, button.secondary {
-    font: inherit; font-weight: 600; border-radius: 9px; padding: 10px 16px; cursor: pointer; border: 1px solid transparent;
-  }
-  button.primary { background: var(--accent); color: var(--accent-text); }
-  button.secondary { background: transparent; color: var(--text); border-color: var(--line); }
-  button:disabled { opacity: .55; cursor: default; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .row > input { flex: 1 1 220px; min-width: 0; }
-  input[type="text"] {
-    font: 1.05rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 10px 12px;
-    border: 1px solid var(--line); border-radius: 9px; background: var(--code-bg); color: var(--text);
-  }
-  input[type="text"]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-  .file-line { margin: 0 0 14px; word-break: break-all; }
-  .code-box { margin-top: 18px; padding: 18px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 12px; text-align: center; }
-  .code-label { color: var(--muted); font-size: .9rem; margin: 0 0 6px; }
-  .code {
-    font: 600 clamp(1.25rem, 5.5vw, 1.7rem)/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    letter-spacing: .02em; margin: 0 0 14px; word-break: break-word; user-select: all;
-  }
-  .code-box .row { justify-content: center; }
-  .offer { margin-top: 18px; padding: 18px; border: 1px solid var(--line); border-radius: 12px; }
-  .offer .name { font-weight: 600; word-break: break-all; margin: 0; }
-  .offer .size { color: var(--muted); margin: 2px 0 14px; }
-  .note { color: var(--muted); font-size: .88rem; margin: 10px 0 0; }
-  .status-box { margin-top: 20px; }
-  #status { margin: 0; font-weight: 500; }
-  #status.ok { color: var(--ok); }
-  #status.bad { color: var(--bad); }
-  #hint { color: var(--muted); font-size: .9rem; margin: 6px 0 0; }
-  .progress { height: 8px; background: var(--bg); border-radius: 99px; overflow: hidden; margin: 12px 0 6px; }
-  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
-  #detail { color: var(--muted); font-size: .88rem; margin: 0; font-variant-numeric: tabular-nums; }
-  .actions { margin-top: 16px; }
-  footer { max-width: 520px; color: var(--muted); font-size: .85rem; margin-top: 18px; padding: 0 4px; }
-  footer a { color: inherit; }
-  [hidden] { display: none !important; }
-</style>
+<meta name="color-scheme" content="light dark">
+<title>P2P File Share · Send files with a short code, end-to-end encrypted</title>
+<meta name="description" content="Send a file from one browser to another with a short code. End-to-end encrypted, direct between browsers when possible. No account, nothing to install, open source.">
+<meta property="og:title" content="P2P File Share">
+<meta property="og:description" content="Send a file to anyone with a short code. End-to-end encrypted. No account, nothing to install.">
+<meta name="theme-color" content="#4f46e5">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M10 12h12M10 12l3-3M10 12l3 3M22 20H10m12 0l-3-3m3 3l-3 3' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
+
+<header class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="/" aria-label="P2P File Share home">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M7 8h10M7 8l3-3M7 8l3 3M17 16H7m10 0l-3-3m3 3l-3 3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      <span>P2P File Share</span>
+    </a>
+    <nav class="nav-links" aria-label="Main">
+      <a class="hide-sm" href="#how">How it works</a>
+      <a class="hide-sm" href="#security">Security</a>
+      <a class="gh" href="https://github.com/lnandanapalli/p2p-file-share" target="_blank" rel="noopener" aria-label="Source code on GitHub">
+        <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </nav>
+  </div>
+</header>
+
 <main>
-  <h1>Share a file</h1>
-  <p class="sub">Send a file to anyone with a short code. End-to-end encrypted.</p>
+  <section class="hero">
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span> End-to-end encrypted · Open source</p>
+    <h1>Send a file to anyone<br>with a short code.</h1>
+    <p class="lede">The file goes straight from your browser to theirs whenever possible. No account, nothing to install, and nobody in between can read it.</p>
+  </section>
 
-  <div class="tabs" role="tablist">
-    <button id="tab-send" role="tab" aria-selected="true">Send</button>
-    <button id="tab-recv" role="tab" aria-selected="false">Receive</button>
-  </div>
-
-  <section id="send-pane">
-    <div id="send-pick">
-      <label class="drop" id="drop">
-        <input type="file" id="file" hidden>
-        <strong>Choose a file</strong> or drop it here
-      </label>
-      <label class="opt"><input type="checkbox" id="send-relay">
-        <span>Hide my IP address from the receiver (may be slower)</span></label>
+  <section class="card" aria-label="Send or receive a file">
+    <div class="tabs" role="tablist">
+      <button id="tab-send" role="tab" aria-selected="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 19V5m0 0l-6 6m6-6l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Send
+      </button>
+      <button id="tab-recv" role="tab" aria-selected="false">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 5v14m0 0l-6-6m6 6l6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Receive
+      </button>
     </div>
-    <div id="send-info" hidden>
-      <p class="file-line" id="send-file"></p>
-      <div class="code-box" id="code-box" hidden>
-        <p class="code-label">Give this code to the receiver</p>
-        <p class="code" id="code"></p>
-        <div class="row">
-          <button class="secondary" id="copy-code">Copy code</button>
-          <button class="secondary" id="copy-link">Copy link</button>
+
+    <section id="send-pane">
+      <div id="send-pick">
+        <label class="drop" id="drop">
+          <input type="file" id="file" hidden>
+          <span class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 16V4m0 0l-4.5 4.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="drop-title">Choose a file <span class="muted">or drop it here</span></span>
+          <span class="drop-sub">Any type. On Chrome and Edge, any size.</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" id="send-relay">
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+          <span class="switch-text"><strong>Hide my IP address</strong><span>Route through the relay instead of connecting directly. May be slower.</span></span>
+        </label>
+      </div>
+
+      <div id="send-info" hidden>
+        <div class="file-row">
+          <span class="file-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5zm0 0v5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          </span>
+          <p class="file-line" id="send-file"></p>
         </div>
-        <p class="note">Keep this page open until the transfer finishes. Each code works once.</p>
+        <div class="code-box" id="code-box" hidden>
+          <p class="code-label">Give this code to the receiver</p>
+          <p class="code" id="code"></p>
+          <div class="row center">
+            <button class="btn secondary" id="copy-code">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 15V5a2 2 0 012-2h10" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+              <span>Copy code</span>
+            </button>
+            <button class="btn secondary" id="copy-link">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M10 14a4 4 0 005.66 0l3-3a4 4 0 00-5.66-5.66l-1 1M14 10a4 4 0 00-5.66 0l-3 3a4 4 0 005.66 5.66l1-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span>Copy link</span>
+            </button>
+          </div>
+          <p class="note">Keep this page open until the transfer finishes. Each code works once.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="recv-pane" hidden>
+      <form id="recv-form" autocomplete="off">
+        <label class="field-label" for="code-input">Code from the sender</label>
+        <div class="row">
+          <input type="text" id="code-input" placeholder="482193-apple-river-ocean"
+                 spellcheck="false" autocapitalize="off" autocorrect="off">
+          <button class="btn primary" id="recv-btn" type="submit">Receive</button>
+        </div>
+      </form>
+      <label class="switch">
+        <input type="checkbox" id="recv-relay">
+        <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        <span class="switch-text"><strong>Hide my IP address</strong><span>Route through the relay instead of connecting directly. May be slower.</span></span>
+      </label>
+      <div class="offer" id="offer" hidden>
+        <div class="file-row">
+          <span class="file-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5zm0 0v5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          </span>
+          <div class="file-meta">
+            <p class="name" id="offer-name"></p>
+            <p class="size" id="offer-size"></p>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn primary" id="accept">Accept and save</button>
+          <button class="btn secondary" id="decline">Decline</button>
+        </div>
+        <p class="note" id="offer-note" hidden></p>
+      </div>
+    </section>
+
+    <div class="status-box" id="status-box" hidden>
+      <p id="status" role="status" aria-live="polite"></p>
+      <p id="hint" hidden></p>
+      <div class="progress" id="progress" hidden><div id="bar"></div></div>
+      <p id="detail"></p>
+      <p class="note" id="save-again" hidden></p>
+      <div class="actions row">
+        <button class="btn secondary" id="cancel" hidden>Cancel</button>
+        <button class="btn primary" id="again" hidden>Start over</button>
       </div>
     </div>
   </section>
 
-  <section id="recv-pane" hidden>
-    <form id="recv-form" class="row" autocomplete="off">
-      <input type="text" id="code-input" placeholder="4821-apple-river-ocean" aria-label="Code"
-             spellcheck="false" autocapitalize="off" autocorrect="off">
-      <button class="primary" id="recv-btn" type="submit">Receive</button>
-    </form>
-    <label class="opt"><input type="checkbox" id="recv-relay">
-      <span>Hide my IP address from the sender (may be slower)</span></label>
-    <div class="offer" id="offer" hidden>
-      <p class="name" id="offer-name"></p>
-      <p class="size" id="offer-size"></p>
-      <div class="row">
-        <button class="primary" id="accept">Accept and save</button>
-        <button class="secondary" id="decline">Decline</button>
-      </div>
-      <p class="note" id="offer-note" hidden></p>
-    </div>
+  <section class="features" id="security" aria-label="Why it's safe">
+    <article>
+      <span class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><rect x="5" y="11" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 11V8a4 4 0 018 0v3" fill="none" stroke="currentColor" stroke-width="2"/></svg></span>
+      <h3>End-to-end encrypted</h3>
+      <p>Every message is sealed with AES-GCM using keys only the two browsers know. The code is checked with SPAKE2, so even the relay can't guess it.</p>
+    </article>
+    <article>
+      <span class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <h3>Direct when possible</h3>
+      <p>Browsers connect straight to each other over WebRTC. If the networks can't, the encrypted data passes through a relay that can't read it.</p>
+    </article>
+    <article>
+      <span class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 3l7 4v5c0 4.5-3 8-7 9-4-1-7-4.5-7-9V7l7-4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <h3>Nothing to sign up for</h3>
+      <p>No account, no tracking, nothing stored on a server. Each code works once, and the keys are thrown away when you're done.</p>
+    </article>
   </section>
 
-  <div class="status-box" id="status-box" hidden>
-    <p id="status"></p>
-    <p id="hint" hidden></p>
-    <div class="progress" id="progress" hidden><div id="bar"></div></div>
-    <p id="detail"></p>
-    <p class="note" id="save-again" hidden></p>
-    <div class="actions row">
-      <button class="secondary" id="cancel" hidden>Cancel</button>
-      <button class="primary" id="again" hidden>Start over</button>
-    </div>
-  </div>
+  <section class="how" id="how">
+    <h2>How it works</h2>
+    <ol class="steps">
+      <li>
+        <span class="num">1</span>
+        <div><h3>Pick a file</h3><p>You get a short code like <code>482193-apple-river-ocean</code>.</p></div>
+      </li>
+      <li>
+        <span class="num">2</span>
+        <div><h3>Share the code</h3><p>Send it in a chat or read it out loud. The receiver types it in, or opens your link.</p></div>
+      </li>
+      <li>
+        <span class="num">3</span>
+        <div><h3>They accept</h3><p>The receiver sees the file name and size first, then the transfer starts.</p></div>
+      </li>
+    </ol>
+    <p class="cli">Prefer the terminal? The same idea ships as a single-file <a href="https://github.com/lnandanapalli/p2p-file-share#readme" target="_blank" rel="noopener">command-line tool</a> for Python and PowerShell.</p>
+  </section>
 </main>
-<footer>
-  Your file is end-to-end encrypted. Only the person with your code can open it.
+
+<footer class="foot">
+  <div class="foot-inner">
+    <span>P2P File Share · MIT licensed</span>
+    <span class="foot-links">
+      <a href="https://github.com/lnandanapalli/p2p-file-share" target="_blank" rel="noopener">Source on GitHub</a>
+      <a href="https://github.com/lnandanapalli/p2p-file-share/issues" target="_blank" rel="noopener">Report an issue</a>
+    </span>
+  </div>
 </footer>
+
 <script type="module" src="app.js"></script>
 </body>
 </html>

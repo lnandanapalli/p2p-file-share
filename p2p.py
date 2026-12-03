@@ -19,7 +19,7 @@ Usage:
   handshake/STUN status.
 
 Flow (default, short codes):
-    1. Sender runs 'send', gets a short code like 4821-apple-river-ocean.
+    1. Sender runs 'send', gets a short code like 482193-apple-river-ocean.
     2. Sender shares the code out-of-band (chat, phone call, etc.).
     3. Receiver runs 'recv' and types the code.
     4. Both sides meet at the relay mailbox picked by the number, prove they
@@ -61,7 +61,6 @@ import os
 import sys
 import hashlib
 import hmac as _hmac
-import base64
 import time
 import select
 import secrets
@@ -70,7 +69,6 @@ import math
 import tempfile
 import shutil
 import traceback
-import zlib
 import http.client
 import threading
 import queue
@@ -89,8 +87,12 @@ STUN_SERVERS = [
 ]
 
 CHUNK_SIZE = 1400   # bytes per DATA packet payload (fits typical MTU)
-WINDOW_SIZE = 32    # max unACKed in-flight packets
-ACK_TIMEOUT = 2.5   # seconds before retransmitting; must exceed 2× max round-trip time
+WINDOW_SIZE = 32    # starting send window (packets); grows with congestion control
+MAX_WINDOW  = 2048  # largest send window in direct mode (~2.8 MB in flight)
+ACK_TIMEOUT = 2.5   # starting retransmit timeout (s); adapts to the measured round trip
+MIN_RTO     = 0.25  # retransmit timeout bounds once round trips are measured (s)
+MAX_RTO     = 8.0
+UDP_BUFFER  = 4 * 1024 * 1024   # requested socket buffers, so a full window isn't dropped locally
 
 # Relay mode travels over HTTPS/TCP, not raw UDP, so the MTU-sized chunk and
 # tiny window above only add overhead there: 32 x 1400 B = ~44 KB in flight
@@ -99,19 +101,24 @@ ACK_TIMEOUT = 2.5   # seconds before retransmitting; must exceed 2× max round-t
 RELAY_CHUNK_SIZE  = 32 * 1024   # must stay < 65 KB (2-byte length in batch format)
 RELAY_WINDOW_SIZE = 96          # ~3 MB in flight per round trip
 RELAY_ACK_TIMEOUT = 15.0        # big batches on a slow uplink take seconds; TCP doesn't drop
-RELAY_BATCH_BYTES = 2 * 1024 * 1024   # cap per POST (relay rejects > 4 MiB)
+# Cap per POST. Kept small so one POST finishes quickly even on a slow uplink
+# (512 KB at 0.5 Mbps is ~8 s, well inside the relay's read timeout).
+RELAY_BATCH_BYTES = 512 * 1024
 # Request pacing: the relay allows ~50 requests/s per IP. 1/0.06 + 1/0.04
 # = ~42/s worst case per peer, so we stay under it instead of eating 429s.
 RELAY_MIN_POST_GAP = 0.06
 RELAY_MIN_GET_GAP  = 0.04
 RELAY_CLOSE_FLUSH  = 2.0     # seconds close() waits for queued packets to go out
-MAX_RETRIES = 200   # per-packet retransmit limit
 CONNECT_TIMEOUT = 3600   # seconds for all connection-phase waits
 PUNCH_INTERVAL = 0.25    # seconds between HELLO salvos
 DONE_TIMEOUT = 120       # seconds to wait for DONE/DONEACK handshake
 STALL_TIMEOUT = 300      # seconds of no progress before declaring the transfer dead
 MAX_FILE_SIZE = 1 * 1024 * 1024 * 1024 * 1024   # 1 TB receive limit
 RESUME_CHUNKS_PER_BIN = 18000   # ~25 MB per binary-search bin (resume negotiation)
+RESUME_HASH_RATE = 50 * 1024 * 1024   # slowest disk we plan for when waiting on a prefix hash (B/s)
+FINISH_QUIET = 2.0      # receiver: after DONE, leave once the sender has been quiet this long
+FINISH_WAIT  = 30.0     # receiver: with every chunk in, wait this long for DONE before leaving
+PROGRESS_EVERY = 0.1    # seconds between progress-line redraws
 
 # ---- Relay mode (opt-in: only used when BOTH sides pass --relay) -------------
 # Some networks (nested virtualization, libslirp-style outbound-only NAT,
@@ -169,15 +176,10 @@ def _vprint(*args, **kwargs):
 # Error handling helpers
 # ===============================================================================
 
-def _die(msg, sock=None, code=1):
-    """Print a clean error message and exit.  Never shows a traceback."""
-    if sock is not None:
-        try:
-            sock.close()
-        except OSError:
-            pass
-    print(f"\n  Error: {msg}")
-    sys.exit(code)
+def _printable(text: str, limit: int = 200) -> str:
+    """Text from the peer, made safe to print: no control characters (so no
+    terminal escape sequences), at most `limit` characters."""
+    return "".join(c if c.isprintable() else "?" for c in text[:limit])
 
 
 def _send_abort_signal(sock, cipher, peer, reason="ABORT", tries=6, delay=0.05):
@@ -1460,6 +1462,9 @@ class RelaySocket:
         self._token     = token
         self._send_dir  = send_dir
         self._recv_dir  = recv_dir
+        # Random reader id: the relay lets only the first reader of a mailbox
+        # direction poll it, so nobody else who learns the token can drain it.
+        self._rid       = secrets.token_hex(16)
 
         # Loopback pair purely so recvfrom()/select() keep working exactly
         # like they would on a real UDP socket -- nothing here is a network
@@ -1477,6 +1482,7 @@ class RelaySocket:
         self._out_q = queue.Queue()
         self._stop  = threading.Event()
         self._closing = False
+        self.conflict = False   # set if the relay says another client owns our mailbox
         self._send_thread = threading.Thread(target=self._send_loop, daemon=True)
         self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
         self._send_thread.start()
@@ -1571,7 +1577,7 @@ class RelaySocket:
 
     def _recv_loop(self):
         conn = _RelayConn(self._host, RELAY_HTTP_TIMEOUT)
-        path = f"/relay/{self._token}/{self._recv_dir}/recv"
+        path = f"/relay/{self._token}/{self._recv_dir}/recv?rid={self._rid}"
         try:
             last_get = 0.0
             while not self._stop.is_set():
@@ -1588,7 +1594,12 @@ class RelaySocket:
                     # Error bodies are plain text, not batches: never feed
                     # them to the decoder. Back off before polling again so
                     # a throttled client doesn't spin.
-                    if status in (429, 503):
+                    if status == 409:
+                        # Someone else is already reading this mailbox.
+                        self.conflict = True
+                        delay = RELAY_RETRY_SLEEP * 4
+                        _vprint("  [relay] mailbox is being read by another client (HTTP 409)")
+                    elif status in (429, 503):
                         delay = _relay_backoff(retry_after)
                         _vprint(f"  [relay] recv throttled (HTTP {status}), "
                                 f"backing off {delay:.1f}s")
@@ -1612,7 +1623,7 @@ class RelaySocket:
 # Short codes: SPAKE2 password-authenticated key exchange  (the default)
 # ===============================================================================
 #
-# The sender gets a short code such as "4821-apple-river-ocean":
+# The sender gets a short code such as "482193-apple-river-ocean":
 #   - The number is a "nameplate". It only picks a mailbox on the relay so
 #     both sides meet in the same place; it is not secret.
 #   - The words are a short password (30 bits). SPAKE2 turns it into a strong
@@ -1660,15 +1671,21 @@ class PakeMismatch(Exception):
     """The peer's confirmation didn't verify: the codes differ."""
 
 
+class MailboxBusy(Exception):
+    """The relay says another client is already reading this code's mailbox."""
+
+
 def make_pake_code() -> str:
-    nameplate = str(secrets.randbelow(9000) + 1000)
+    # Six digits: 900,000 mailboxes, so strangers' codes practically never
+    # collide and nobody can cheaply sweep every mailbox.
+    nameplate = str(secrets.randbelow(900000) + 100000)
     words = [_WORDLIST[secrets.randbelow(len(_WORDLIST))] for _ in range(PAKE_WORDS)]
     return "-".join([nameplate] + words)
 
 
 def parse_pake_code(code: str):
     """
-    "4821-apple-river-ocean" (dashes or spaces, any case) ->
+    "482193-apple-river-ocean" (dashes or spaces, any case) ->
     (nameplate, password_bytes). Returns None if this isn't a short code at
     all (so the caller can try the long formats). Raises ValueError if it
     looks like a short code but is malformed.
@@ -1678,7 +1695,7 @@ def parse_pake_code(code: str):
         return None
     if len(parts[0]) > 6 or len(parts) != 1 + PAKE_WORDS:
         raise ValueError(f"A short code is a number and {PAKE_WORDS} words, "
-                         f"like 4821-apple-river-ocean.")
+                         f"like 482193-apple-river-ocean.")
     for w in parts[1:]:
         if w not in _WORD_INDEX:
             raise ValueError(f"Unknown word: {w!r}")
@@ -1804,6 +1821,8 @@ class PakeSession:
                                  else f"\r  {status} {elapsed}s  ")
                 sys.stdout.flush()
 
+            if self.sock.conflict:
+                raise MailboxBusy()
             got = self._recv(0.25)
             if got is None:
                 continue
@@ -1976,13 +1995,14 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
         return False
 
     chunk_cache = {}
-    acked       = set()
-    sent_time   = {}
-    retries     = {}
+    acked       = _Bits(total_chunks)    # one bit per chunk: 1 TB stays at ~94 MB
+    sent_time   = {}                     # in-flight seq -> last send time
+    retransmitted = set()                # in-flight seqs sent more than once (no RTT sample)
     next_seq    = 0
 
     if resume_seq > 0:
-        acked    = set(range(resume_seq))
+        resume_seq = min(resume_seq, total_chunks)
+        acked.set_range(resume_seq)
         next_seq = resume_seq
         print(f"  Skipping {resume_seq} already-received chunks "
               f"({_fmt(min(resume_seq * CHUNK_SIZE, filesize))} already at receiver).")
@@ -1996,20 +2016,37 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
                 raise OSError(f"Error reading source file: {e}") from e
         return chunk_cache[seq]
 
-    last_acked_count  = 0
+    # ---- Congestion control (direct mode) ---------------------------------
+    # Slow start + additive increase, halve on loss (like TCP Reno), with a
+    # retransmit timeout from the measured round trip (RFC 6298). The relay
+    # path is TCP underneath, so there the window and timeout stay fixed.
+    adaptive = not USE_RELAY
+    cwnd     = float(WINDOW_SIZE)
+    ssthresh = float(MAX_WINDOW) if adaptive else float(WINDOW_SIZE)
+    max_win  = MAX_WINDOW if adaptive else WINDOW_SIZE
+    rto      = ACK_TIMEOUT
+    srtt = rttvar = None
+    last_cut = 0.0
+    # RACK-style fast loss detection: once a packet sent AFTER p has been
+    # acknowledged, p is presumed lost a little over one round trip after it
+    # was sent, instead of waiting out the whole retransmit timeout.
+    rack_xmit = 0.0
+
+    last_acked_count  = acked.count
     # None until the first packet is sent; prevents the stall timer from
     # firing before any data has left the socket.
     last_progress_t   = None
+    last_draw         = 0.0
 
     try:
-        while len(acked) < total_chunks:
+        while acked.count < total_chunks:
             now = time.time()
 
             # ---- Stall detection --------------------------------------------
             # If the acked count hasn't moved in STALL_TIMEOUT seconds the
             # receiver has gone away without sending T_ABORT.
-            if len(acked) > last_acked_count:
-                last_acked_count = len(acked)
+            if acked.count > last_acked_count:
+                last_acked_count = acked.count
                 last_progress_t  = now
             elif last_progress_t is not None and now - last_progress_t > STALL_TIMEOUT:
                 print(f"\n  Transfer stalled -- no progress for {STALL_TIMEOUT}s. "
@@ -2017,62 +2054,80 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
                 return False
 
             # ---- Fill the send window ---------------------------------------
-            while (
-                next_seq < total_chunks
-                and (next_seq - len(acked)) < WINDOW_SIZE
-            ):
+            while next_seq < total_chunks and len(sent_time) < int(cwnd):
                 _send_data_pkt(sock, peer, cipher, next_seq, _get_chunk(next_seq))
                 sent_time[next_seq] = now
-                retries.setdefault(next_seq, 0)
                 if last_progress_t is None:
                     last_progress_t = now   # arm stall timer on first send
                 next_seq += 1
 
             # ---- Retransmit timed-out packets --------------------------------
-            # Also prunes acked entries so the scan stays O(in-flight),
-            # not O(total-chunks-ever-sent) -- critical for large files.
-            for seq in list(sent_time):
-                if seq in acked:
-                    del sent_time[seq]
-                    retries.pop(seq, None)
-                    continue
-                if now - sent_time[seq] > ACK_TIMEOUT:
-                    retries[seq] += 1
-                    if retries[seq] > MAX_RETRIES:
-                        print(f"\n  Chunk {seq} hit the retry limit "
-                              f"({MAX_RETRIES} attempts). "
-                              f"Network may be too lossy or receiver disconnected.")
-                        return False
+            lost = timer_fired = False
+            reo_wnd = (srtt / 4) if srtt else 0.0
+            for seq, t in list(sent_time.items()):
+                late = now - t
+                timer_fired = timer_fired or late > rto
+                if late > rto or (adaptive and srtt is not None and t < rack_xmit - reo_wnd
+                                  and late > srtt + reo_wnd):
+                    lost = True
+                    retransmitted.add(seq)
                     _send_data_pkt(sock, peer, cipher, seq, _get_chunk(seq))
                     sent_time[seq] = now
+            if lost and adaptive and now - last_cut > (srtt or rto):
+                # One loss event per round trip: shrink the window.
+                last_cut = now
+                ssthresh = max(cwnd * 0.7, 16.0)   # gentler than halving, like CUBIC
+                cwnd     = ssthresh
+                if timer_fired:
+                    rto = min(rto * 2, MAX_RTO)   # nothing got through: back off (RFC 6298)
 
             # ---- Drain incoming ACKs ----------------------------------------
             while True:
                 try:
-                    ready = select.select([sock], [], [], 0.01)
+                    ready = select.select([sock], [], [], 0.005)
                 except OSError:
                     break
                 if not ready[0]:
                     break
                 try:
                     raw, _ = sock.recvfrom(RECV_BUF)
-                    ptype, pl = cipher.decrypt(raw)
-                    if ptype == T_ACK and pl and len(pl) >= 4:
-                        ack_seq = struct.unpack(">I", pl[:4])[0]
-                        if ack_seq != 0xFFFFFFFF:
-                            acked.add(ack_seq)
-                            chunk_cache.pop(ack_seq, None)
-                    elif ptype == T_ABORT:
-                        print("\n  Receiver cancelled the transfer.")
-                        return False
                 except OSError:
-                    pass
+                    break
+                ptype, pl = cipher.decrypt(raw)
+                if ptype == T_ACK and pl and len(pl) >= 4:
+                    ack_seq = struct.unpack(">I", pl[:4])[0]
+                    if ack_seq >= total_chunks or not acked.set(ack_seq):
+                        continue                    # 0xFFFFFFFF (META-ACK) or a duplicate
+                    chunk_cache.pop(ack_seq, None)
+                    t_sent = sent_time.pop(ack_seq, None)
+                    if t_sent is not None and t_sent > rack_xmit:
+                        rack_xmit = t_sent
+                    if ack_seq in retransmitted:
+                        retransmitted.discard(ack_seq)
+                    elif t_sent is not None and adaptive:
+                        sample = time.time() - t_sent
+                        if srtt is None:
+                            srtt, rttvar = sample, sample / 2
+                        else:
+                            rttvar = 0.75 * rttvar + 0.25 * abs(srtt - sample)
+                            srtt   = 0.875 * srtt + 0.125 * sample
+                        rto = min(max(srtt + 4 * rttvar, MIN_RTO), MAX_RTO)
+                    if cwnd < ssthresh:
+                        cwnd += 1.0                 # slow start
+                    else:
+                        cwnd += 1.0 / cwnd          # congestion avoidance
+                    cwnd = min(cwnd, float(max_win))
+                elif ptype == T_ABORT:
+                    print("\n  Receiver cancelled the transfer.")
+                    return False
 
             # ---- Progress display -------------------------------------------
-            pct        = len(acked) * 100 // total_chunks
-            done_bytes = min(len(acked) * CHUNK_SIZE, filesize)
-            sys.stdout.write(_progress_text(pct, done_bytes, filesize))
-            sys.stdout.flush()
+            if now - last_draw >= PROGRESS_EVERY:
+                last_draw  = now
+                pct        = acked.count * 100 // total_chunks
+                done_bytes = min(acked.count * CHUNK_SIZE, filesize)
+                sys.stdout.write(_progress_text(pct, done_bytes, filesize))
+                sys.stdout.flush()
 
     except KeyboardInterrupt:
         print("\n  Cancelled.")
@@ -2169,7 +2224,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
         if ptype == T_HELLO:
             pass   # late punch reply -- ignore (DH already done)
         elif ptype == T_ABORT:
-            reason = payload[:200].decode("utf-8", "replace") if payload else "ABORT"
+            reason = _printable(payload.decode("utf-8", "replace")) if payload else "ABORT"
             print(f"\n  Sender cancelled before transfer started ({reason}).")
             return None
         elif ptype == T_META and payload:
@@ -2188,9 +2243,10 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 continue
 
             raw_name = meta["name"]
-            filename = os.path.basename(raw_name)
+            filename = _safe_filename(raw_name)
             if not filename or filename.startswith("."):
-                print(f"\n  Sender provided an invalid filename: {raw_name!r}")
+                print(f"\n  Sender provided an invalid filename: {_printable(raw_name)!r}")
+                _send_abort_signal(sock, cipher, addr, "NAME")
                 return None
 
             filesize = meta["size"]
@@ -2303,14 +2359,27 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
             print(f"\n  Cannot create temp file: {e}")
             return None
 
-    received_seqs = set(range(confirmed_chunks)) if using_resume else set()
+    got_bits = _Bits(total_chunks)            # one bit per chunk, not a Python set
+    if using_resume:
+        got_bits.set_range(confirmed_chunks)
     done          = False
     last_recv_t   = time.time()
+    last_draw     = 0.0
+
+    def _all_in():
+        return got_bits.count >= total_chunks
 
     try:
-        while len(received_seqs) < total_chunks or not done:
+        # Leave only once every chunk is in AND the sender has said DONE. If
+        # we left as soon as the last chunk arrived, a lost final ACK would
+        # leave the sender resending into a closed port until it gave up and
+        # reported a failure for a transfer that actually worked.
+        while not (_all_in() and done):
+            now = time.time()
             # ---- Stall detection --------------------------------------------
-            if time.time() - last_recv_t > STALL_TIMEOUT:
+            if now - last_recv_t > (FINISH_WAIT if _all_in() else STALL_TIMEOUT):
+                if _all_in():
+                    break     # everything is here; the sender just never said DONE
                 print(f"\n  Transfer stalled -- no data received for "
                       f"{STALL_TIMEOUT}s. Sender may have disconnected.")
                 _send_abort_signal(sock, cipher, peer, "STALL")
@@ -2319,12 +2388,10 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 return None
 
             try:
-                ready = select.select([sock], [], [], 2.0)
+                ready = select.select([sock], [], [], 1.0)
             except OSError:
                 continue
             if not ready[0]:
-                if len(received_seqs) >= total_chunks:
-                    break   # have everything, must have missed DONE
                 continue
 
             try:
@@ -2332,21 +2399,16 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
             except OSError:
                 continue
 
-            # Reset stall timer on any successful receive from our peer
-            if addr == peer:
-                last_recv_t = time.time()
-
             ptype, payload = cipher.decrypt(raw)
-            if ptype is None:
+            if ptype is None or addr != peer:
                 continue
-            if addr != peer:
-                continue
+            last_recv_t = time.time()
 
             if ptype == T_DATA and payload and len(payload) > 4:
                 seq = struct.unpack(">I", payload[:4])[0]
                 if seq >= total_chunks:
                     continue
-                if seq not in received_seqs:
+                if not got_bits.get(seq):
                     chunk = payload[4:]
                     try:
                         tmp.seek(seq * CHUNK_SIZE)
@@ -2357,17 +2419,19 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                         tmp.close()
                         _partial_saved_msg(working_path)
                         return None
-                    received_seqs.add(seq)
+                    got_bits.set(seq)
                 # Always ACK (even duplicates) so sender can advance its window
                 try:
                     sock.sendto(cipher.encrypt(T_ACK, struct.pack(">I", seq)), addr)
                 except OSError:
                     pass
 
-                pct = len(received_seqs) * 100 // total_chunks
-                got = min(len(received_seqs) * CHUNK_SIZE, filesize)
-                sys.stdout.write(_progress_text(pct, got, filesize))
-                sys.stdout.flush()
+                if last_recv_t - last_draw >= PROGRESS_EVERY or _all_in():
+                    last_draw = last_recv_t
+                    pct = got_bits.count * 100 // total_chunks
+                    got = min(got_bits.count * CHUNK_SIZE, filesize)
+                    sys.stdout.write(_progress_text(pct, got, filesize))
+                    sys.stdout.flush()
 
             elif ptype == T_DONE:
                 try:
@@ -2375,8 +2439,6 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 except OSError:
                     pass
                 done = True
-                if len(received_seqs) >= total_chunks:
-                    break
 
             elif ptype == T_META:
                 # Re-ACK in case sender missed our first META-ACK
@@ -2389,7 +2451,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                     pass
 
             elif ptype == T_ABORT:
-                reason = payload[:200].decode("utf-8", "replace") if payload else "ABORT"
+                reason = _printable(payload.decode("utf-8", "replace")) if payload else "ABORT"
                 print(f"\n  Sender cancelled the transfer ({reason}).")
                 tmp.close()
                 _partial_saved_msg(working_path)
@@ -2407,6 +2469,9 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 pass
             _partial_saved_msg(working_path)
             return None
+
+        if done:
+            _linger_after_done(sock, cipher, peer)
 
     except KeyboardInterrupt:
         _send_abort_signal(sock, cipher, peer, "CANCEL")
@@ -2446,6 +2511,123 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
 # ===============================================================================
 # Utilities
 # ===============================================================================
+
+
+def _linger_after_done(sock, cipher, peer):
+    """Our DONEACK can be lost too. Keep answering a repeated DONE until the
+    sender has been quiet for FINISH_QUIET seconds (at most DONE_TIMEOUT)."""
+    quiet_since = time.time()
+    end = quiet_since + DONE_TIMEOUT
+    while time.time() < end and time.time() - quiet_since < FINISH_QUIET:
+        try:
+            if not select.select([sock], [], [], 0.25)[0]:
+                continue
+            raw, addr = sock.recvfrom(RECV_BUF)
+        except OSError:
+            continue
+        ptype, _ = cipher.decrypt(raw)
+        if ptype is None or addr != peer:
+            continue
+        quiet_since = time.time()
+        if ptype == T_DONE:
+            try:
+                sock.sendto(cipher.encrypt(T_DONEACK, b"OK"), addr)
+            except OSError:
+                pass
+
+
+class _Bits:
+    """A fixed-size set of chunk numbers, one bit each, with a running count."""
+
+    def __init__(self, n):
+        self._b = bytearray((n + 7) // 8)
+        self.count = 0
+
+    def get(self, i):
+        return (self._b[i >> 3] >> (i & 7)) & 1 == 1
+
+    def set(self, i):
+        """Mark i; returns True if it wasn't marked before."""
+        byte, bit = i >> 3, 1 << (i & 7)
+        if self._b[byte] & bit:
+            return False
+        self._b[byte] |= bit
+        self.count += 1
+        return True
+
+    def set_range(self, n):
+        """Mark 0 .. n-1 (only used on a fresh instance)."""
+        full = n >> 3
+        self._b[:full] = b"\xff" * full
+        for i in range(full * 8, n):
+            self._b[i >> 3] |= 1 << (i & 7)
+        self.count = n
+
+
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | \
+    {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+
+
+def _safe_filename(raw: str) -> str:
+    """The sender's file name, safe to create on any OS (same rules as p2p.ps1):
+    last path component only; control characters and characters Windows
+    forbids become '_'; no trailing dots or spaces; Windows device names get a
+    '_' prefix; at most 200 characters (keeping the extension)."""
+    name = raw.replace("\\", "/").split("/")[-1]
+    name = "".join("_" if (ord(c) < 32 or ord(c) == 127 or c in '<>:"|?*') else c for c in name)
+    name = name.rstrip(" .")
+    if name.split(".")[0].upper() in _WIN_RESERVED:
+        name = "_" + name
+    if len(name) > 200:
+        root, ext = os.path.splitext(name)
+        ext = ext[:20]
+        name = root[:200 - len(ext)] + ext
+    return name
+
+
+class _PrefixHasher:
+    """SHA-256 of a file's first N bytes, for resume negotiation.
+
+    Resume asks for many prefixes of the same file (exact check, go-back
+    steps, binary search). Hashing each from byte 0 again made large resumes
+    take so long that the other side gave up. This keeps the hash state every
+    CHECKPOINT bytes (and at every prefix asked for), so each later question
+    only hashes from the nearest checkpoint below it.
+    """
+
+    CHECKPOINT = 64 * 1024 * 1024
+
+    def __init__(self):
+        self._files = {}   # path -> (identity, {offset: hash state})
+
+    def digest(self, path, nbytes):
+        st = os.stat(path)
+        ident = (st.st_size, st.st_mtime_ns)
+        entry = self._files.get(path)
+        if entry is None or entry[0] != ident:
+            entry = (ident, {0: hashlib.sha256()})
+            self._files[path] = entry
+        points = entry[1]
+        nbytes = min(nbytes, st.st_size)
+        start = max(o for o in points if o <= nbytes)
+        h = points[start].copy()
+        pos = start
+        with open(path, "rb") as f:
+            f.seek(pos)
+            while pos < nbytes:
+                step = min(1 << 20, nbytes - pos, self.CHECKPOINT - pos % self.CHECKPOINT)
+                blk = f.read(step)
+                if not blk:
+                    break
+                h.update(blk)
+                pos += len(blk)
+                if pos % self.CHECKPOINT == 0 and pos not in points:
+                    points[pos] = h.copy()
+        points.setdefault(pos, h.copy())
+        return h.digest()
+
+
+_PREFIX_HASHER = _PrefixHasher()
 
 
 def _fmt(n):
@@ -2548,55 +2730,9 @@ def _partial_saved_msg(working_path):
 # ===============================================================================
 
 
-def _prefix_crc32_chunks(filepath, num_chunks):
-    """CRC32 of the first num_chunks * CHUNK_SIZE bytes of filepath."""
-    crc = 0
-    remaining = num_chunks * CHUNK_SIZE
-    with open(filepath, "rb") as f:
-        while remaining > 0:
-            blk = f.read(min(65536, remaining))
-            if not blk:
-                break
-            crc = zlib.crc32(blk, crc)
-            remaining -= len(blk)
-    return struct.pack(">I", crc & 0xFFFFFFFF)
-
 def _prefix_sha256_chunks(filepath, num_chunks):
     """SHA-256 of the first num_chunks * CHUNK_SIZE bytes of filepath."""
-    h = hashlib.sha256()
-    remaining = num_chunks * CHUNK_SIZE
-    with open(filepath, "rb") as f:
-        while remaining > 0:
-            blk = f.read(min(65536, remaining))
-            if not blk:
-                break
-            h.update(blk)
-            remaining -= len(blk)
-    return h.digest()
-
-
-def _precompute_bin_crc32s(filepath, partial_chunks, chunks_per_bin):
-    """
-    Single sequential pass through filepath.
-    Returns a list where result[i] = CRC32(bytes 0 .. (i+1)*chunks_per_bin*CHUNK_SIZE - 1).
-    Unwritten regions (partial final chunk) are treated as zero bytes.
-    Length = ceil(partial_chunks / chunks_per_bin).
-    """
-    snapshots = []
-    crc = 0
-    with open(filepath, "rb") as f:
-        for idx in range(partial_chunks):
-            blk = f.read(CHUNK_SIZE)
-            if not blk:
-                blk = b"\x00" * CHUNK_SIZE
-            elif len(blk) < CHUNK_SIZE:
-                blk = blk + b"\x00" * (CHUNK_SIZE - len(blk))
-            crc = zlib.crc32(blk, crc)
-            if (idx + 1) % chunks_per_bin == 0:
-                snapshots.append(crc & 0xFFFFFFFF)
-    if partial_chunks % chunks_per_bin != 0:
-        snapshots.append(crc & 0xFFFFFFFF)
-    return snapshots
+    return _PREFIX_HASHER.digest(filepath, num_chunks * CHUNK_SIZE)
 
 
 def _resume_binary_search(sock, peer, cipher, partial_path, partial_chunks,
@@ -2613,16 +2749,21 @@ def _resume_binary_search(sock, peer, cipher, partial_path, partial_chunks,
     print("  Verifying partial file for resume...")
 
     def _query(num_chunks):
-        # Send HASHQ, wait for the matching HASHR.  Retry up to 5 times with
-        # an 8-second window each -- _sock_recv_typed drains wrong-type packets
-        # instantly so the budget measures genuine silence, not noise.
+        # Send HASHQ, wait for the matching HASHR, re-asking every 8 s in case
+        # a packet was lost. The sender has to hash up to num_chunks of its
+        # file first, so the total wait scales with that size (at a slow-disk
+        # RESUME_HASH_RATE) instead of a fixed 40 s that big files exceeded.
+        # _sock_recv_typed drains wrong-type packets instantly, so the budget
+        # measures genuine silence, not noise.
         req = struct.pack(">Q", num_chunks)
-        for _ in range(5):
+        deadline = time.time() + 40 + num_chunks * CHUNK_SIZE / RESUME_HASH_RATE
+        while time.time() < deadline:
             try:
                 sock.sendto(cipher.encrypt(T_HASHQ, req), peer)
             except OSError:
                 pass
-            pl = _sock_recv_typed(sock, cipher, peer, T_HASHR, 8.0)
+            pl = _sock_recv_typed(sock, cipher, peer, T_HASHR,
+                                  min(8.0, max(deadline - time.time(), 0.1)))
             if pl is None:
                 continue
             if len(pl) >= 40 and struct.unpack(">Q", pl[:8])[0] == num_chunks:
@@ -2756,6 +2897,13 @@ def _bind_udp():
             except (AttributeError, OSError):
                 pass
         sock.bind((bind_host, 0))
+        # Bigger socket buffers so a full send window isn't dropped by our own
+        # OS before it reaches the wire (best effort; the OS may cap it).
+        for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, UDP_BUFFER)
+            except OSError:
+                pass
     except OSError as e:
         print(f"  Error: cannot create UDP socket: {e}")
         sys.exit(1)
@@ -2818,6 +2966,11 @@ def _pake_connect(code, is_sender, sock, local_ip, local_port, connect_timeout):
             print("\n  Error: the codes didn't match.")
             print("  Check the code for typos. Each code allows only one attempt, so the")
             print("  sender has to run 'send' again for a new code.")
+            sock.close()
+            sys.exit(1)
+        except MailboxBusy:
+            print("\n  Error: someone else is already using this code.")
+            print("  The sender has to run 'send' again for a new code.")
             sock.close()
             sys.exit(1)
         if peer_flags is None:
@@ -3289,7 +3442,7 @@ def main():
         print("    python p2p.py send <file> [-6] [--relay] [--long-code] [--connect-timeout SECONDS] [--verbose]")
         print("    python p2p.py recv        [-6] [--relay] [--connect-timeout SECONDS] [--resume PARTIAL_FILE] [--verbose]")
         print()
-        print("  The sender gets a short code like 4821-apple-river-ocean; the receiver")
+        print("  The sender gets a short code like 482193-apple-river-ocean; the receiver")
         print("  types it in. Both sides meet briefly at the relay to verify the code")
         print("  (SPAKE2) and swap addresses, then the file goes directly peer-to-peer.")
         print()

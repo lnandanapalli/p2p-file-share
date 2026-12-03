@@ -2,7 +2,7 @@
 
 Send a file from one browser to another with a short code, nothing to install. This is a separate app from `p2p.py` / `p2p.ps1` (they don't talk to each other); it only shares the relay in `../relay`.
 
-1. The sender opens the page, picks a file, and gets a code like `4821-apple-river-ocean` (plus a **Copy link** button: the link opens the receive page with the code filled in).
+1. The sender opens the page, picks a file, and gets a code like `482193-apple-river-ocean` (plus a **Copy link** button: the link opens the receive page with the code filled in).
 2. The receiver opens the page, enters the code (or opens the link), and accepts the file.
 3. The file goes **directly between the two browsers** (WebRTC) when possible, otherwise **through the relay**. Either way it is end-to-end encrypted.
 
@@ -15,7 +15,7 @@ Plain HTML and JavaScript: no frameworks, no npm, no third-party code. The conta
 | Meet | Both browsers poll the relay mailbox picked by the code's **number** (not secret). |
 | Verify the code | **SPAKE2** (RFC 9382, RFC 3526 2048-bit group) with the code's **words** as the password, plus key confirmation. A wrong code stops both sides. The relay only ever sees data derived from the number, so it can't test guesses offline; an attacker gets one live guess (about 1 in a billion). |
 | Connect | The WebRTC offer/answer is sent **encrypted under the SPAKE2 key**. That ties WebRTC's own encryption (DTLS) to the code, so the relay can't sit in the middle. The **sender** decides: WebRTC if its data channel opens within 10 s, otherwise the relay. It tells the receiver, so both always agree. |
-| Transfer | Every message is encrypted with **AES-GCM** (separate key per direction), numbered and acknowledged, over whichever transport was chosen. The receiver accepts or declines first, and confirms when the file is saved. |
+| Transfer | Every message is encrypted with **AES-GCM** (separate key per direction), numbered and acknowledged, over whichever transport was chosen. The receiver accepts or declines first, and confirms when the file is saved. Over WebRTC the data channel is already reliable, so nothing is resent; over the relay, messages are resent only after everything queued has actually left the browser, so a slow uplink doesn't trigger resends of data that was never lost. |
 
 **Hide my IP address** (a checkbox on either side, "relay only") skips WebRTC: the other side then never learns your IP address. WebRTC normally reveals each side's IP address to the other, as any direct connection does.
 
@@ -63,7 +63,8 @@ Written for current Chrome, Edge, Firefox and Safari (it uses only standard WebC
 
 | File | Purpose |
 |---|---|
-| `site/index.html` | The page and its styles |
+| `site/index.html` | The page |
+| `site/styles.css` | Its styles (light and dark, desktop and phone) |
 | `site/app.js` | Page logic |
 | `site/session.js` | One send/receive: rendezvous, SPAKE2, WebRTC or relay, file protocol |
 | `site/transport.js` | Relay mailbox pipe, WebRTC pipe, and the encrypted acknowledged stream |

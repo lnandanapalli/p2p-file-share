@@ -16,9 +16,12 @@ import { sleep, setTimer, clearTimer, every, anySignal, timeoutSignal } from "./
 const POST_GAP = 80;          // ms between POSTs  } stays well under the relay's
 const GET_GAP = 50;           // ms between GETs   } 50 requests/s per IP
 const POLL_TIMEOUT = 25000;   // ms; must exceed the relay's 20 s long-poll
-const POST_TIMEOUT = 15000;
+// Small batches with a generous timeout, so one POST always finishes even on
+// a slow uplink (512 KB at 0.5 Mbps is ~8 s). Big 2 MB batches with a 15 s
+// timeout could never finish below ~1.1 Mbps, and the transfer never moved.
+const POST_TIMEOUT = 60000;
 const RETRY = 250;
-const BATCH_BYTES = 2 * 1024 * 1024;   // relay rejects bodies over 4 MiB
+const BATCH_BYTES = 512 * 1024;
 const BATCH_PACKETS = 256;
 
 function encodeBatch(pkts) {
@@ -61,10 +64,17 @@ export async function relayReachable(base) {
   }
 }
 
+function randomHex(bytes) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export class RelayPipe {
   constructor(base, token, sendDir, recvDir) {
     this.sendUrl = `${base}/relay/${token}/${sendDir}/send`;
-    this.recvUrl = `${base}/relay/${token}/${recvDir}/recv`;
+    // Random reader id: the relay lets only the first reader of a mailbox
+    // direction poll it, so nobody else who learns the token can drain it.
+    this.recvUrl = `${base}/relay/${token}/${recvDir}/recv?rid=${randomHex(16)}`;
+    this.conflict = false;   // set if the relay says another client reads our mailbox
     this.queue = [];
     this.onpacket = null;
     this.closed = false;
@@ -75,6 +85,9 @@ export class RelayPipe {
     this.sendLoop();
     this.recvLoop();
   }
+
+  // Packets not yet accepted by the relay.
+  get backlog() { return this.queue.length + (this.posting ? 1 : 0); }
 
   send(pkt) {
     if (this.closed) return;
@@ -148,7 +161,8 @@ export class RelayPipe {
         continue;
       }
       if (!resp.ok) {
-        await sleep(resp.status === 429 || resp.status === 503 ? backoff(resp) : RETRY);
+        if (resp.status === 409) this.conflict = true;
+        await sleep(resp.status === 429 || resp.status === 503 ? backoff(resp) : RETRY * 4);
         continue;
       }
       for (const p of decodeBatch(body)) if (!this.closed && this.onpacket) this.onpacket(p);
@@ -158,6 +172,9 @@ export class RelayPipe {
 
 // ---- WebRTC -----------------------------------------------------------------
 
+const RTC_HIGH_WATER = 4 * 1024 * 1024;
+const RTC_LOW_WATER = 1024 * 1024;
+
 export class RtcPipe {
   constructor(pc, dc) {
     this.pc = pc;
@@ -166,7 +183,10 @@ export class RtcPipe {
     this.handler = null;
     this.early = [];        // packets that arrive before anyone listens
     this.onclose = null;
+    this.pending = [];
     dc.binaryType = "arraybuffer";
+    dc.bufferedAmountLowThreshold = RTC_LOW_WATER;
+    dc.addEventListener("bufferedamountlow", () => this.pump());
     dc.onmessage = (e) => {
       const p = new Uint8Array(e.data);
       if (this.handler) this.handler(p);
@@ -181,13 +201,33 @@ export class RtcPipe {
     while (fn && this.early.length) fn(this.early.shift());
   }
 
+  // The data channel throws once its send buffer passes ~16 MB, so keep our
+  // own queue and hand packets over only while the buffer is below HIGH_WATER.
   send(pkt) {
-    if (this.dc.readyState === "open") this.dc.send(pkt);
+    if (this.dc.readyState !== "open") return;
+    this.pending.push(pkt);
+    this.pump();
   }
+
+  pump() {
+    while (this.pending.length && this.dc.readyState === "open" &&
+           this.dc.bufferedAmount < RTC_HIGH_WATER) {
+      try {
+        this.dc.send(this.pending[0]);
+      } catch {
+        return;            // buffer full after all: retry on bufferedamountlow
+      }
+      this.pending.shift();
+    }
+  }
+
+  // Packets still on this machine (our queue or the channel's own buffer).
+  get backlog() { return this.pending.length + (this.dc.bufferedAmount > 0 ? 1 : 0); }
 
   async close(flushMs = 2000) {
     const end = Date.now() + flushMs;
-    while (this.dc.readyState === "open" && this.dc.bufferedAmount > 0 && Date.now() < end) await sleep(20);
+    while (this.dc.readyState === "open" && (this.pending.length || this.dc.bufferedAmount > 0) &&
+           Date.now() < end) await sleep(20);
     this.dc.onclose = null;
     try { this.dc.close(); } catch {}
     try { this.pc.close(); } catch {}
@@ -228,6 +268,12 @@ export class Mailbox {
 // and in order; a replayed or duplicated packet is just an old sequence
 // number. Acks only go out once a message has been handled, which gives
 // end-to-end backpressure (e.g. a slow disk on the receiver).
+//
+// Over WebRTC the data channel is itself reliable and ordered, so nothing is
+// ever resent there. Over the relay, the resend timer only runs while nothing
+// of ours is still queued on this machine: on a slow uplink the queue alone
+// can take longer than the timeout to drain, and resending then would just
+// pile duplicates on top of data that was never lost.
 
 const MSG = 0, ACK = 1;
 
@@ -238,8 +284,9 @@ export class SecureStream {
     this.pipe = pipe;
     this.sendKey = sendKey;
     this.recvKey = recvKey;
-    this.window = opts.window ?? 128;
-    this.rto = opts.rto ?? 10000;          // ms without ack progress before resending
+    this.reliable = opts.reliable ?? pipe.kind === "webrtc";
+    this.window = opts.window ?? (this.reliable ? 128 : 64);
+    this.rto = opts.rto ?? 10000;          // ms without ack progress (after our queue drained) before resending
     this.idleTimeout = opts.idleTimeout ?? 120000;
     this.onmessage = null;                 // async (type, payload) => {}
     this.onerror = null;                   // (StreamError) => {}
@@ -264,7 +311,12 @@ export class SecureStream {
     this.failed = null;
     this.closed = false;
 
-    pipe.onpacket = (p) => { this.rxChain = this.rxChain.then(() => this.receive(p)); };
+    // Each link is caught: one failure must not silently stop every later
+    // packet (a rejected promise skips all the .then()s chained after it).
+    pipe.onpacket = (p) => {
+      this.rxChain = this.rxChain.then(() => this.receive(p))
+        .catch((e) => this.fail(`Receive error: ${e && e.message ? e.message : e}`));
+    };
     // Handle a closed channel only after packets already received (e.g. a
     // CANCEL) have been processed, so the peer's last message isn't lost.
     if ("onclose" in pipe) pipe.onclose = () => { this.rxChain = this.rxChain.then(() => this.fail("The connection closed.")); };
@@ -303,7 +355,7 @@ export class SecureStream {
       if (this.closed) return;
       const ct = await seal(this.sendKey, nonce96(ctr), frame);
       this.pipe.send(concat(u64(ctr), ct));
-    });
+    }).catch((e) => this.fail(`Send error: ${e && e.message ? e.message : e}`));
   }
 
   sendAck() {
@@ -352,6 +404,7 @@ export class SecureStream {
   tick() {
     if (this.closed) return;
     const now = Date.now();
+    if (this.reliable || (this.pipe.backlog ?? 0) > 0) this.progressAt = now;   // see note above
     if (this.base < this.nextSeq && now - this.progressAt > this.rto) {
       // Go-back-N: resend everything unacked.
       this.progressAt = now;

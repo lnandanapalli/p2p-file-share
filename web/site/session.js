@@ -19,8 +19,9 @@ import { sleep, setTimer, clearTimer } from "./timers.js";
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-// Rendezvous message kinds
-const MAGIC = enc.encode("SPW1");
+// Rendezvous message kinds. "SPW2": sealed messages carry a random nonce
+// (v1 derived it from the kind), so v1 and v2 pages never mix.
+const MAGIC = enc.encode("SPW2");
 const K_ELEM = 0x45, K_CONF = 0x43, K_OFFER = 0x4f, K_ANSWER = 0x41, K_TRANSPORT = 0x54;
 const VERSION = 1;
 const F_RELAY = 1;          // this side asked for relay only
@@ -56,22 +57,26 @@ class Rendezvous {
   async next(ms) {
     for (;;) {
       if (this.cancelled) throw new CancelledError();
+      if (this.pipe.conflict) throw new Error("Someone else is already using this code. Ask the sender for a new one.");
       const p = await this.mb.next(ms);
       if (!p) return null;
       if (p.length >= 5 && C.equalBytes(p.subarray(0, 4), MAGIC)) return { kind: p[4], body: p.subarray(5) };
     }
   }
 
-  // Each (direction key, kind) seals exactly one message, so the kind can
-  // serve as the GCM nonce; resends repeat the identical packet.
+  // A fresh random 96-bit nonce per sealed message, sent along with it: never
+  // reused, however many times a message is rebuilt (resends just repeat the
+  // identical packet). The kind is bound in as associated data.
   async seal(kind, payload) {
     const k = this.isSender ? this.keys.rdvS2R : this.keys.rdvR2S;
-    return C.concat(MAGIC, new Uint8Array([kind]), await C.seal(k, C.nonce96(kind), payload));
+    const nonce = C.randomNonce();
+    return C.concat(MAGIC, new Uint8Array([kind]), nonce, await C.seal(k, nonce, payload, new Uint8Array([kind])));
   }
 
   async open(kind, body) {
+    if (body.length < 12 + 16) return null;
     const k = this.isSender ? this.keys.rdvR2S : this.keys.rdvS2R;
-    return C.open(k, C.nonce96(kind), body);
+    return C.open(k, body.subarray(0, 12), body.subarray(12), new Uint8Array([kind]));
   }
 
   // SPAKE2 + key confirmation. Returns the peer's flags, null on timeout;

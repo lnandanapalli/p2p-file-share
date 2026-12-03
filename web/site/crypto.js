@@ -67,7 +67,7 @@ export const kdf = (h, label) => hmac(h, enc.encode(label));
 
 // ---- codes ------------------------------------------------------------------
 //
-// "4821-apple-river-ocean": the number picks a relay mailbox (not secret),
+// "482193-apple-river-ocean": the number picks a relay mailbox (not secret),
 // the words are the SPAKE2 password (30 bits).
 
 export const CODE_WORDS = 3;
@@ -81,7 +81,9 @@ function randInt(n) {     // uniform in [0, n), n < 2^32
 }
 
 export function makeCode() {
-  const parts = [String(1000 + randInt(9000))];
+  // Six digits: 900,000 mailboxes, so strangers' codes practically never
+  // collide and nobody can cheaply sweep every mailbox.
+  const parts = [String(100000 + randInt(900000))];
   for (let i = 0; i < CODE_WORDS; i++) parts.push(WORDS[randInt(WORDS.length)]);
   return parts.join("-");
 }
@@ -94,7 +96,7 @@ export function parseCode(input) {
   if (hashAt >= 0) s = s.slice(hashAt + 1);
   const parts = s.toLowerCase().replace(/[-_.,]/g, " ").split(/\s+/).filter(Boolean);
   if (parts.length !== 1 + CODE_WORDS || !/^[0-9]{1,6}$/.test(parts[0]))
-    throw new Error(`A code is a number and ${CODE_WORDS} words, like 4821-apple-river-ocean.`);
+    throw new Error(`A code is a number and ${CODE_WORDS} words, like 482193-apple-river-ocean.`);
   for (const w of parts.slice(1))
     if (!WORD_INDEX.has(w)) throw new Error(`"${w}" isn't one of the code words. Check the spelling.`);
   parts[0] = String(parseInt(parts[0], 10));
@@ -194,14 +196,18 @@ export function nonce96(counter) {    // 4 zero bytes || 64-bit counter
   return concat(new Uint8Array(4), u64be(counter));
 }
 
-export async function seal(key, nonce, data) {
-  return new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, data));
+export const randomNonce = () => crypto.getRandomValues(new Uint8Array(12));
+
+export async function seal(key, nonce, data, aad) {
+  const alg = aad ? { name: "AES-GCM", iv: nonce, additionalData: aad } : { name: "AES-GCM", iv: nonce };
+  return new Uint8Array(await subtle.encrypt(alg, key, data));
 }
 
 // Returns the plaintext, or null if it doesn't authenticate.
-export async function open(key, nonce, data) {
+export async function open(key, nonce, data, aad) {
+  const alg = aad ? { name: "AES-GCM", iv: nonce, additionalData: aad } : { name: "AES-GCM", iv: nonce };
   try {
-    return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, data));
+    return new Uint8Array(await subtle.decrypt(alg, key, data));
   } catch {
     return null;
   }

@@ -6,7 +6,7 @@ Like Magic Wormhole, but you don't install anything.
 
 ## In a browser: `web/`
 
-`web/` is a separate browser version for people who'd rather not use a terminal: open the page, pick a file, share a short code, and the file goes directly between the two browsers (WebRTC) or through the same relay, end-to-end encrypted. It doesn't interoperate with `p2p.py` / `p2p.ps1`. See [web/README.md](web/README.md) for how it works and how to deploy it.
+`web/` is a separate browser version for people who'd rather not use a terminal: open the page, pick a file or type some text, share a short code, and it goes through the same relay (or, if the sender turns it on, directly between the two browsers over WebRTC), end-to-end encrypted. It doesn't interoperate with `p2p.py` / `p2p.ps1`. See [web/README.md](web/README.md) for how it works and how to deploy it.
 
 ## No Python? Use `p2p.ps1` (Windows)
 

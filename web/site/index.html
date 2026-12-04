@@ -5,10 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
-<title>P2P File Share · Send files with a short code, end-to-end encrypted</title>
-<meta name="description" content="Send a file from one browser to another with a short code. End-to-end encrypted, direct between browsers when possible. No account, nothing to install, open source.">
+<title>P2P File Share · Send files and text with a short code, end-to-end encrypted</title>
+<meta name="description" content="Send a file or text from one browser to another with a short code. End-to-end encrypted. No account, nothing to install, open source.">
 <meta property="og:title" content="P2P File Share">
-<meta property="og:description" content="Send a file to anyone with a short code. End-to-end encrypted. No account, nothing to install.">
+<meta property="og:description" content="Send a file or text to anyone with a short code. End-to-end encrypted. No account, nothing to install.">
 <meta name="theme-color" content="#4f46e5">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M10 12h12M10 12l3-3M10 12l3 3M22 20H10m12 0l-3-3m3 3l-3 3' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="styles.css">
@@ -35,13 +35,24 @@
 </header>
 
 <main>
+  <div class="modebar" role="radiogroup" aria-label="What to share">
+    <button id="mode-file" role="radio" aria-checked="true">
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5zm0 0v5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      Files
+    </button>
+    <button id="mode-text" role="radio" aria-checked="false">
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      Text
+    </button>
+  </div>
+
   <section class="hero">
     <p class="eyebrow"><span class="dot" aria-hidden="true"></span> End-to-end encrypted · Open source</p>
-    <h1>Send a file to anyone<br>with a short code.</h1>
-    <p class="lede">The file goes straight from your browser to theirs whenever possible. No account, nothing to install, and nobody in between can read it.</p>
+    <h1 id="headline">Send a file to anyone<br>with a short code.</h1>
+    <p class="lede">No account, nothing to install, and nobody in between can read it: not even the relay that carries it.</p>
   </section>
 
-  <section class="card" aria-label="Send or receive a file">
+  <section class="card" aria-label="Send or receive">
     <div class="tabs" role="tablist">
       <button id="tab-send" role="tab" aria-selected="true">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 19V5m0 0l-6 6m6-6l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -61,13 +72,28 @@
             <svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 16V4m0 0l-4.5 4.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </span>
           <span class="drop-title">Choose a file <span class="muted">or drop it here</span></span>
-          <span class="drop-sub">Any type. On Chrome and Edge, any size.</span>
+          <span class="drop-sub">Any type, any size.</span>
         </label>
-        <label class="switch">
-          <input type="checkbox" id="send-relay">
-          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
-          <span class="switch-text"><strong>Hide my IP address</strong><span>Route through the relay instead of connecting directly. May be slower.</span></span>
-        </label>
+        <form id="text-form" autocomplete="off" hidden>
+          <label class="field-label" for="text-input">Text to send</label>
+          <textarea id="text-input" rows="5" spellcheck="false" placeholder="Paste a link, a password, a note…"></textarea>
+          <div class="row between">
+            <span class="note" id="text-count">0 characters</span>
+            <button class="btn primary" id="text-btn" type="submit" disabled>Send text</button>
+          </div>
+        </form>
+        <div class="options">
+          <label class="switch">
+            <input type="checkbox" id="opt-webrtc">
+            <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+            <span class="switch-text"><strong>Direct connection (WebRTC)</strong><span>Try connecting the two browsers directly. Can be faster, but each side learns the other's IP address. Off: everything goes through the relay.</span></span>
+          </label>
+          <label class="switch sub" id="opt-fallback-row">
+            <input type="checkbox" id="opt-fallback" checked disabled>
+            <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+            <span class="switch-text"><strong>Fall back to the relay if WebRTC fails</strong><span>If no direct connection is made within a few seconds, use the relay instead of giving up.</span></span>
+          </label>
+        </div>
       </div>
 
       <div id="send-info" hidden>
@@ -90,7 +116,7 @@
               <span>Copy link</span>
             </button>
           </div>
-          <p class="note">Keep this page open until the transfer finishes. Each code works once.</p>
+          <p class="note">Keep this page open until the receiver has it. Each code works once.</p>
         </div>
       </div>
     </section>
@@ -104,11 +130,7 @@
           <button class="btn primary" id="recv-btn" type="submit">Receive</button>
         </div>
       </form>
-      <label class="switch">
-        <input type="checkbox" id="recv-relay">
-        <span class="track" aria-hidden="true"><span class="thumb"></span></span>
-        <span class="switch-text"><strong>Hide my IP address</strong><span>Route through the relay instead of connecting directly. May be slower.</span></span>
-      </label>
+      <p class="note">Works for both files and text. The sender chooses how to connect.</p>
       <div class="offer" id="offer" hidden>
         <div class="file-row">
           <span class="file-icon" aria-hidden="true">
@@ -120,16 +142,28 @@
           </div>
         </div>
         <div class="row">
-          <button class="btn primary" id="accept">Accept and save</button>
+          <button class="btn primary" id="accept">Accept and download</button>
           <button class="btn secondary" id="decline">Decline</button>
         </div>
         <p class="note" id="offer-note" hidden></p>
+      </div>
+      <div class="text-out" id="text-out" hidden>
+        <label class="field-label" for="text-received">Received text</label>
+        <textarea id="text-received" rows="5" readonly spellcheck="false"></textarea>
+        <div class="row">
+          <button class="btn secondary" id="copy-text" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 15V5a2 2 0 012-2h10" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+            <span>Copy text</span>
+          </button>
+        </div>
       </div>
     </section>
 
     <div class="status-box" id="status-box" hidden>
       <p id="status" role="status" aria-live="polite"></p>
       <p id="hint" hidden></p>
+      <p class="notice" id="notice" hidden></p>
+      <p class="via" id="via" hidden></p>
       <div class="progress" id="progress" hidden><div id="bar"></div></div>
       <p id="detail"></p>
       <p class="note" id="save-again" hidden></p>
@@ -148,8 +182,8 @@
     </article>
     <article>
       <span class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-      <h3>Direct when possible</h3>
-      <p>Browsers connect straight to each other over WebRTC. If the networks can't, the encrypted data passes through a relay that can't read it.</p>
+      <h3>Relay or direct, your choice</h3>
+      <p>By default the encrypted data passes through a relay that can't read it, and neither side sees the other's IP address. The sender can turn on a direct WebRTC connection instead.</p>
     </article>
     <article>
       <span class="f-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 3l7 4v5c0 4.5-3 8-7 9-4-1-7-4.5-7-9V7l7-4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
@@ -163,7 +197,7 @@
     <ol class="steps">
       <li>
         <span class="num">1</span>
-        <div><h3>Pick a file</h3><p>You get a short code like <code>482193-apple-cactus-jungle</code>.</p></div>
+        <div><h3>Pick a file or type some text</h3><p>You get a short code like <code>482193-apple-cactus-jungle</code>.</p></div>
       </li>
       <li>
         <span class="num">2</span>
@@ -171,7 +205,7 @@
       </li>
       <li>
         <span class="num">3</span>
-        <div><h3>They accept</h3><p>The receiver sees the file name and size first, then the transfer starts.</p></div>
+        <div><h3>They get it</h3><p>A file arrives as a normal download once they accept it; text shows up on their page, ready to copy.</p></div>
       </li>
     </ol>
     <p class="cli">Prefer the terminal? The same idea ships as a single-file <a href="https://github.com/lnandanapalli/p2p-file-share#readme" target="_blank" rel="noopener">command-line tool</a> for Python and PowerShell.</p>

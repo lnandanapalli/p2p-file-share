@@ -3,13 +3,16 @@
 // 1. Both sides meet in a relay mailbox picked by the code's number and run
 //    SPAKE2 with the words as the password, with key confirmation. A wrong
 //    code aborts both sides.
-// 2. Unless either side asked for "relay only", they swap WebRTC offer/answer
-//    sealed under the SPAKE2 key. That authenticates the DTLS fingerprints in
-//    the SDP, so the relay can't sit in the middle of the WebRTC connection.
-// 3. The SENDER decides the transport (WebRTC if its data channel opened in
-//    time, else the relay) and tells the receiver, so both always agree.
-// 4. The file goes over a SecureStream (AES-GCM, ordered, acknowledged) on
-//    that transport: META -> ACCEPT/DECLINE -> DATA... -> END -> DONE.
+// 2. The transport is the SENDER's choice. By default it is the relay. If the
+//    sender turned on WebRTC, they swap a WebRTC offer/answer sealed under the
+//    SPAKE2 key (that authenticates the DTLS fingerprints in the SDP, so the
+//    relay can't sit in the middle). If the data channel isn't open within a
+//    few seconds, the sender falls back to the relay, or gives up if it
+//    turned fallback off.
+// 3. The sender tells the receiver its decision, so both always agree.
+// 4. The file or text goes over a SecureStream (AES-GCM, ordered,
+//    acknowledged) on that transport: META -> ACCEPT/DECLINE -> DATA... ->
+//    END -> DONE. Text is accepted without asking.
 
 import * as C from "./crypto.js";
 import { RelayPipe, RtcPipe, Mailbox, SecureStream, relayReachable } from "./transport.js";
@@ -24,7 +27,7 @@ const dec = new TextDecoder();
 const MAGIC = enc.encode("SPW2");
 const K_ELEM = 0x45, K_CONF = 0x43, K_OFFER = 0x4f, K_ANSWER = 0x41, K_TRANSPORT = 0x54;
 const VERSION = 1;
-const F_RELAY = 1;          // this side asked for relay only
+const F_RELAY = 1;          // relay only (senders set it unless WebRTC is on; kept for older pages)
 
 // Stream message types
 const T_META = 1, T_ACCEPT = 2, T_DECLINE = 3, T_DATA = 4, T_END = 5, T_CANCEL = 6, T_DONE = 7;
@@ -33,7 +36,15 @@ export const CHUNK = 60 * 1024;   // + ~30 bytes framing must fit the relay batc
 const READ_BLOCK = 1024 * 1024;
 const WAIT_FOREVER = 3600 * 1000;
 const RESEND = 5000, REPLY_GAP = 1000;
-const ICE_GATHER_MAX = 3000, ICE_AFTER_SRFLX = 500, ANSWER_TIMEOUT = 30000, RTC_OPEN_TIMEOUT = 10000;
+// The whole WebRTC attempt (gather, swap offer/answer, open the channel) gets
+// RTC_BUDGET ms before the sender gives up on it.
+const ICE_GATHER_MAX = 2000, ICE_AFTER_SRFLX = 300, RTC_BUDGET = 6000;
+
+// Transport decisions the sender announces.
+export const D_WEBRTC = "webrtc", D_RELAY = "relay", D_FALLBACK = "relay-fallback", D_FAILED = "failed";
+
+// Text bigger than this isn't text; send it as a file.
+export const MAX_TEXT = 1024 * 1024;
 
 export class CancelledError extends Error {
   constructor() { super("Cancelled."); }
@@ -188,17 +199,23 @@ const sdpFrom = (payload) => JSON.parse(dec.decode(payload)).sdp;
 // Sender: offer, wait for the answer, wait for the channel. RtcPipe or null.
 async function senderWebRtc(rdv) {
   let pc;
+  const deadline = Date.now() + RTC_BUDGET;
+  const left = () => Math.max(0, deadline - Date.now());
   try {
+    if (typeof RTCPeerConnection !== "function") throw new Error("WebRTC unavailable");
     pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     const dc = pc.createDataChannel("file", { ordered: true });
     const opened = new Promise((r) => { dc.onopen = () => r(true); });
+    const failed = new Promise((r) => {
+      pc.addEventListener("connectionstatechange", () => pc.connectionState === "failed" && r(false));
+    });
     await pc.setLocalDescription(await pc.createOffer());
     await iceGathered(pc);
     const offer = await rdv.seal(K_OFFER, sdpPayload(pc));
-    const ans = await rdv.waitFor([K_ANSWER], ANSWER_TIMEOUT, () => [offer, rdv.conf]);
-    if (!ans) throw new Error("no answer");
+    const ans = await rdv.waitFor([K_ANSWER], left(), () => [offer, rdv.conf]);
+    if (!ans) throw new Error("no answer in time");
     await pc.setRemoteDescription({ type: "answer", sdp: sdpFrom(ans.payload) });
-    if (!(await Promise.race([opened, sleep(RTC_OPEN_TIMEOUT).then(() => false)]))) throw new Error("no channel");
+    if (!(await Promise.race([opened, failed, sleep(left()).then(() => false)]))) throw new Error("channel didn't open in time");
     return new RtcPipe(pc, dc);
   } catch (e) {
     if (e instanceof CancelledError) throw e;
@@ -238,10 +255,10 @@ function speedometer() {
 
 // Keep re-sending the transport decision until the receiver shows up on the
 // chosen transport, then leave the mailbox.
-async function announceTransport(rdv, stream, decision) {
+async function announceTransport(rdv, stream, decision, maxMs = 120000) {
   const pkt = await rdv.seal(K_TRANSPORT, enc.encode(decision));
   const start = Date.now();
-  while (!stream.gotAny && !stream.failed && !stream.closed && Date.now() - start < 120000) {
+  while (!(stream && (stream.gotAny || stream.failed || stream.closed)) && Date.now() - start < maxMs) {
     rdv.sendPkts([pkt]);
     await sleep(2000);
   }
@@ -250,9 +267,17 @@ async function announceTransport(rdv, stream, decision) {
 
 // ---- send ---------------------------------------------------------------------------
 
-// ui: { code(code), status(text), hint(text), connected(kind), waitingAccept(),
-//       progress(done, total, bytesPerSec), done(text) }
-export function startSend(file, opts, ui) {
+// item: { kind: "file", file } or { kind: "text", text }
+// opts: { webrtc: try a direct connection first, fallback: use the relay if it fails }
+// ui: { code(code), status(text), hint(text), connected(kind), fallback(),
+//       waitingAccept(), progress(done, total, bytesPerSec), done(text) }
+export function startSend(item, opts, ui) {
+  const isText = item.kind === "text";
+  const file = isText ? new Blob([enc.encode(item.text)]) : item.file;
+  const meta = isText
+    ? { kind: "text", name: "text", size: file.size, type: "text/plain" }
+    : { kind: "file", name: file.name, size: file.size, type: file.type || "" };
+  if (isText && file.size > MAX_TEXT) throw new Error("That's too much text. Send it as a file instead.");
   const ctl = { cancelled: false, stream: null, rdv: null };
   ctl.cancel = () => cancel(ctl);
   ctl.result = (async () => {
@@ -264,14 +289,26 @@ export function startSend(file, opts, ui) {
     if (ctl.cancelled) throw new CancelledError();
     ui.code(code);
     try {
-      const myFlags = opts.relayOnly ? F_RELAY : 0;
+      const myFlags = opts.webrtc ? 0 : F_RELAY;
       const peerFlags = await rdv.handshake(spake, myFlags, WAIT_FOREVER,
         (ms) => ui.status(`Waiting for the receiver to enter the code… ${fmtTime(ms)}`));
       if (peerFlags === null) throw new Error("Nobody entered the code within an hour.");
-      ui.status("Code verified. Connecting…");
 
-      let pipe = (myFlags | peerFlags) & F_RELAY ? null : await senderWebRtc(rdv);
-      const decision = pipe ? "webrtc" : "relay";
+      let pipe = null, decision = D_RELAY;
+      if (!((myFlags | peerFlags) & F_RELAY)) {
+        ui.status("Code verified. Trying a direct connection (WebRTC)…");
+        pipe = await senderWebRtc(rdv);
+        if (ctl.cancelled) throw new CancelledError();
+        if (pipe) decision = D_WEBRTC;
+        else if (opts.fallback) { decision = D_FALLBACK; ui.fallback(); }
+        else {
+          await announceTransport(rdv, null, D_FAILED, 4000);
+          throw new Error("The direct connection (WebRTC) failed, and falling back to the relay is turned off. " +
+            "Turn on the fallback, or turn off WebRTC, and send again.");
+        }
+      } else {
+        ui.status("Code verified. Connecting through the relay…");
+      }
       if (!pipe) pipe = new RelayPipe(RELAY_URL, rdv.keys.relayToken, "s2r", "r2s");
       const stream = (ctl.stream = new SecureStream(pipe, rdv.keys.dataS2R, rdv.keys.dataR2S));
       const inbox = new Inbox();
@@ -280,7 +317,7 @@ export function startSend(file, opts, ui) {
       announceTransport(rdv, stream, decision);
       ui.connected(decision);
 
-      await stream.send(T_META, json({ name: file.name, size: file.size, type: file.type || "" }));
+      await stream.send(T_META, json(meta));
       ui.waitingAccept();
       const reply = await inbox.next();
       if (reply.type === T_DECLINE) { await stream.close(); return ui.done("The receiver declined the file."); }
@@ -310,7 +347,7 @@ export function startSend(file, opts, ui) {
       }
       await sleep(300);           // let our final ack reach the receiver
       await stream.close();
-      ui.done(`Sent ${file.name}. The receiver has it.`);
+      ui.done(isText ? "Text sent. The receiver has it." : `Sent ${file.name}. The receiver has it.`);
     } catch (e) {
       await teardown(ctl);
       throw e;
@@ -321,11 +358,11 @@ export function startSend(file, opts, ui) {
 
 // ---- receive -------------------------------------------------------------------------
 
-// ui: { status(text), hint(text), connected(kind), offer(meta) -> Promise<sink|null>,
-//       progress(done, total, bytesPerSec), done(text) }
-// A sink is { write(Uint8Array), close(), abort() } created by the UI (it needs
-// the user's click to open a save dialog).
-export function startReceive(codeText, opts, ui) {
+// ui: { status(text), hint(text), connected(kind), fallback(), offer(meta) -> Promise<sink|null>,
+//       text(string), progress(done, total, bytesPerSec), done(text) }
+// A sink is { write(Uint8Array), close(), abort() } created by the UI once the
+// user accepts. The transport is the sender's choice.
+export function startReceive(codeText, ui) {
   const ctl = { cancelled: false, stream: null, rdv: null };
   ctl.cancel = () => cancel(ctl);
   ctl.result = (async () => {
@@ -335,7 +372,7 @@ export function startReceive(codeText, opts, ui) {
     const rdv = (ctl.rdv = new Rendezvous(await C.mailboxToken(nameplate), false));
     let sink = null, pc = null;
     try {
-      const myFlags = opts.relayOnly ? F_RELAY : 0;
+      const myFlags = 0;
       let hinted = false;
       const peerFlags = await rdv.handshake(spake, myFlags, WAIT_FOREVER, (ms) => {
         ui.status(`Finding the sender… ${fmtTime(ms)}`);
@@ -379,10 +416,14 @@ export function startReceive(codeText, opts, ui) {
       }
 
       let pipe;
-      if (decision === "webrtc") {
+      if (decision === D_FAILED) {
+        throw new Error("The direct connection (WebRTC) failed, and the sender turned off falling back to the relay. " +
+          "Ask them to send again.");
+      } else if (decision === D_WEBRTC) {
         pipe = rtcPipe && (await Promise.race([rtcPipe, sleep(15000).then(() => null)]));
         if (!pipe) throw new Error("Couldn't connect to the sender. Please try again.");
       } else {
+        if (decision === D_FALLBACK) ui.fallback();
         rtcDiag(pc, "sender chose the relay");
         try { pc && pc.close(); } catch {}
         pipe = new RelayPipe(RELAY_URL, rdv.keys.relayToken, "r2s", "s2r");
@@ -390,7 +431,7 @@ export function startReceive(codeText, opts, ui) {
       rdv.close();
       const stream = (ctl.stream = new SecureStream(pipe, rdv.keys.dataR2S, rdv.keys.dataS2R));
       ui.connected(decision);
-      ui.status("Connected. Waiting for the file details…");
+      ui.status("Connected. Waiting for the details…");
 
       const inbox = new Inbox();
       let meta = null, received = 0;
@@ -412,8 +453,10 @@ export function startReceive(codeText, opts, ui) {
       if (typeof meta.name !== "string" || !Number.isSafeInteger(meta.size) || meta.size < 0)
         throw new Error("The sender sent invalid file details.");
       meta.name = safeName(meta.name);
+      const isText = meta.kind === "text";
+      if (isText && meta.size > MAX_TEXT) throw new Error("The sender sent too much text.");
 
-      sink = await ui.offer(meta);
+      sink = isText ? textSink() : await ui.offer(meta);
       if (ctl.cancelled) throw new CancelledError();
       if (!sink) {
         await stream.send(T_DECLINE);
@@ -430,13 +473,14 @@ export function startReceive(codeText, opts, ui) {
         if (m.type === T_END) break;
       }
       if (received !== meta.size) throw new Error("The transfer ended early.");
-      ui.status("Saving…");
+      ui.status(isText ? "Finishing…" : "Saving…");
       await sink.close();
+      if (isText) ui.text(sink.text);
       sink = null;
       await stream.send(T_DONE);
       await stream.flush(5000).catch(() => {});
       await stream.close();
-      ui.done(`Received ${meta.name}.`);
+      ui.done(isText ? "Text received." : `Received ${meta.name}. It's in your downloads.`);
     } catch (e) {
       if (sink) { try { await sink.abort(); } catch {} }
       await teardown(ctl);             // flushes the stream (e.g. a CANCEL) first
@@ -448,6 +492,16 @@ export function startReceive(codeText, opts, ui) {
 }
 
 // ---- shared ----------------------------------------------------------------------
+
+function textSink() {
+  const parts = [];
+  return {
+    text: "",
+    write(chunk) { parts.push(chunk.slice()); },
+    close() { this.text = new TextDecoder("utf-8").decode(C.concat(...parts)); parts.length = 0; },
+    abort() { parts.length = 0; },
+  };
+}
 
 async function cancel(ctl) {
   if (ctl.cancelled) return;

@@ -19,6 +19,8 @@
   --ok-soft: #e9f8ef;
   --bad: #b91c1c;
   --bad-soft: #fdecec;
+  --warn: #a16207;
+  --warn-soft: #fef6e0;
   --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px -8px rgba(15, 23, 42, .12);
   --radius: 16px;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -43,6 +45,8 @@
     --ok-soft: #12251a;
     --bad: #f87171;
     --bad-soft: #2a1414;
+    --warn: #facc15;
+    --warn-soft: #2a2410;
     --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 12px 32px -12px rgba(0, 0, 0, .6);
   }
 }
@@ -178,6 +182,41 @@ main {
   font-size: 1.08rem;
 }
 
+/* ---- mode bar (files / text) */
+
+.modebar {
+  display: flex;
+  justify-content: center;
+  gap: 4px;
+  width: max-content;
+  margin: 28px auto 0;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+}
+.modebar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  font-size: .95rem;
+  padding: 8px 20px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.modebar button:hover:not(:disabled) { color: var(--text); }
+.modebar button[aria-checked="true"] { background: var(--accent); color: var(--accent-text); }
+.modebar button:disabled { cursor: default; }
+.modebar button:disabled[aria-checked="false"] { opacity: .5; }
+.modebar + .hero { padding-top: 32px; }
+
 /* ---- main card */
 
 .card {
@@ -289,6 +328,32 @@ main {
 .switch-text strong { font-weight: 600; }
 .switch-text span { color: var(--muted); font-size: .85rem; }
 
+.options { margin-top: 4px; }
+.switch.sub { margin-left: 50px; margin-top: 12px; }
+.switch.sub.off { opacity: .55; cursor: default; }
+
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 120px;
+  padding: 11px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: .95rem/1.5 var(--mono);
+  resize: vertical;
+}
+textarea::placeholder { color: var(--faint); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+textarea[readonly] { background: var(--surface-2); }
+#text-form .row { margin-top: 10px; align-items: center; }
+.row.between { justify-content: space-between; }
+#text-count { margin: 0; }
+#text-count.bad { color: var(--bad); }
+.text-out { margin-top: 18px; }
+.text-out .row { margin-top: 10px; }
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -397,6 +462,27 @@ input[type="text"]:disabled { background: var(--surface-2); color: var(--muted);
 #status.ok::before { content: "\2713"; background: var(--ok-soft); }
 #status.bad::before { content: "!"; background: var(--bad-soft); font-weight: 800; }
 #hint { margin: 6px 0 0; color: var(--muted); font-size: .9rem; }
+.notice {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: .9rem;
+  font-weight: 600;
+}
+.via { margin: 8px 0 0; color: var(--muted); font-size: .86rem; }
+.via::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+  vertical-align: 1px;
+}
+.via.direct::before { background: var(--ok); }
 .progress {
   height: 8px;
   margin: 14px 0 8px;

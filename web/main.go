@@ -91,7 +91,7 @@ func loadSite(relayURL string) (map[string]*file, error) {
 
 func securityHeaders(h http.Header, relayOrigin string) {
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
-		"connect-src 'self' "+relayOrigin+"; worker-src blob:; img-src 'self' data:; object-src 'none'; "+
+		"connect-src 'self' "+relayOrigin+"; worker-src 'self' blob:; img-src 'self' data:; object-src 'none'; "+
 		"base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")

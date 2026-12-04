@@ -1,10 +1,10 @@
 # Browser client (share.nlpdf.site)
 
-Send a file from one browser to another with a short code, nothing to install. This is a separate app from `p2p.py` / `p2p.ps1` (they don't talk to each other); it only shares the relay in `../relay`.
+Send a file or a piece of text (a link, a password, a note) from one browser to another with a short code, nothing to install. This is a separate app from `p2p.py` / `p2p.ps1` (they don't talk to each other); it only shares the relay in `../relay`.
 
-1. The sender opens the page, picks a file, and gets a code like `482193-apple-cactus-jungle` (plus a **Copy link** button: the link opens the receive page with the code filled in).
-2. The receiver opens the page, enters the code (or opens the link), and accepts the file.
-3. The file goes **directly between the two browsers** (WebRTC) when possible, otherwise **through the relay**. Either way it is end-to-end encrypted.
+1. The sender opens the page, picks **Files** or **Text** in the bar at the top, chooses a file or types the text, and gets a code like `482193-apple-cactus-jungle` (plus a **Copy link** button: the link opens the receive page with the code filled in).
+2. The receiver opens the page, enters the code (or opens the link). A file is offered first (name and size) and, once accepted, arrives as a normal browser download; text appears on the page, ready to copy.
+3. Everything goes **through the relay** by default. The sender can turn on a **direct connection (WebRTC)** instead. Either way it is end-to-end encrypted.
 
 Plain HTML and JavaScript: no frameworks, no npm, no third-party code. The container is a small Go server with no dependencies either.
 
@@ -14,10 +14,17 @@ Plain HTML and JavaScript: no frameworks, no npm, no third-party code. The conta
 |---|---|
 | Meet | Both browsers poll the relay mailbox picked by the code's **number** (not secret). |
 | Verify the code | **SPAKE2** (RFC 9382, RFC 3526 2048-bit group) with the code's **words** as the password, plus key confirmation. A wrong code stops both sides. The relay only ever sees data derived from the number, so it can't test guesses offline; an attacker gets one live guess (about 1 in a billion). |
-| Connect | The WebRTC offer/answer is sent **encrypted under the SPAKE2 key**. That ties WebRTC's own encryption (DTLS) to the code, so the relay can't sit in the middle. The **sender** decides: WebRTC if its data channel opens within 10 s, otherwise the relay. It tells the receiver, so both always agree. |
+| Connect | The WebRTC offer/answer is sent **encrypted under the SPAKE2 key**. That ties WebRTC's own encryption (DTLS) to the code, so the relay can't sit in the middle. Only if the **sender** turned WebRTC on. The sender decides and tells the receiver, so both always agree: WebRTC if its data channel opens within about 6 s, otherwise the relay (or, with fallback off, it stops and says so on both sides). |
 | Transfer | Every message is encrypted with **AES-GCM** (separate key per direction), numbered and acknowledged, over whichever transport was chosen. The receiver accepts or declines first, and confirms when the file is saved. Over WebRTC the data channel is already reliable, so nothing is resent; over the relay, messages are resent only after everything queued has actually left the browser, so a slow uplink doesn't trigger resends of data that was never lost. |
 
-**Hide my IP address** (a checkbox on either side, "relay only") skips WebRTC: the other side then never learns your IP address. WebRTC normally reveals each side's IP address to the other, as any direct connection does.
+### Transport options (sender only)
+
+| Option | Default | Effect |
+|---|---|---|
+| **Direct connection (WebRTC)** | off | Off: everything goes through the relay, and neither side learns the other's IP address. On: the browsers try to connect directly first; that reveals each side's IP address to the other, as any direct connection does. |
+| **Fall back to the relay if WebRTC fails** | on | Only with WebRTC on. If no direct connection is made within about 6 seconds, both pages show "WebRTC failed. Falling back to the relay." and the transfer continues through the relay. Off: the transfer stops with an error instead. |
+
+The receiver has no options: it follows the sender. Both choices are remembered in the sender's browser.
 
 There is no TURN server: when two networks can't connect directly, the relay plays that role, with the same end-to-end encryption.
 
@@ -55,8 +62,9 @@ Files are revalidated on every load (cheap `304`s), so a new deployment takes ef
 
 Written for current Chrome, Edge, Firefox and Safari (it uses only standard WebCrypto, WebRTC and BigInt). The automated tests ran in Chromium; try a transfer in Firefox and Safari before relying on them.
 
-- **Chrome and Edge** save straight to disk (a save dialog opens when you accept), so file size isn't limited by memory.
-- **Firefox and Safari** collect the file in the page and download it at the end. Very large files (several GB) may fail there; the page warns above 1 GB.
+- Received files are **ordinary browser downloads**: no save dialog, they go to the Downloads folder and show up in the browser's download bar. In Chrome, Edge and Firefox the page streams the file to a small service worker (`sw.js`) that hands it to the browser's download manager as it arrives, with progress, so size isn't limited by memory. Cancelling the download in the browser cancels the transfer.
+- Where that isn't available (Safari, or a browser with service workers turned off), the page collects the file in memory and starts the download when it is complete. Very large files (several GB) may fail there; the page warns above 1 GB.
+- Text (up to 1 MB) is shown on the receiver's page; nothing is downloaded.
 - Keep both pages open until the transfer finishes. Its timers run in a Web Worker so a background tab isn't slowed down, but phones may pause a browser that isn't on screen, so keep it in front there. A dropped transfer can't be resumed; send it again.
 
 ## Files
@@ -66,7 +74,9 @@ Written for current Chrome, Edge, Firefox and Safari (it uses only standard WebC
 | `site/index.html` | The page |
 | `site/styles.css` | Its styles (light and dark, desktop and phone) |
 | `site/app.js` | Page logic |
-| `site/session.js` | One send/receive: rendezvous, SPAKE2, WebRTC or relay, file protocol |
+| `site/download.js` | Saving a received file as a browser download (via `sw.js`, or from memory) |
+| `site/sw.js` | Service worker that streams received files to the browser's download manager |
+| `site/session.js` | One send/receive: rendezvous, SPAKE2, relay or WebRTC, file and text protocol |
 | `site/transport.js` | Relay mailbox pipe, WebRTC pipe, and the encrypted acknowledged stream |
 | `site/crypto.js` | Codes, SPAKE2, AES-GCM (WebCrypto + BigInt) |
 | `site/timers.js` | Worker-based timers, so background tabs aren't slowed down |

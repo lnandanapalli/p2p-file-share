@@ -18,6 +18,8 @@ connects over HTTPS, so put TLS in front of it (Azure App Service does this).
 
 ## Deployment notes
 
+Pushes to `main` publish the relay image to GitHub Container Registry and can deploy it to App Service; see [docs/deployment.md](../docs/deployment.md).
+
 - **Run exactly one instance.** Sessions and rate-limit state live in memory;
   with several instances the two peers could land on different ones.
 - **Client IP** is read only from the `X-Client-IP` header (set by Azure App

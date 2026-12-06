@@ -1,6 +1,7 @@
 // Page logic: wires the UI to session.js.
 
 import { startSend, startReceive, CancelledError } from "./session.js";
+import { RELAY_MAX_FILE, RELAY_LIMITS } from "./transport.js";
 import { MismatchError, parseCode } from "./crypto.js";
 
 const $ = (id) => document.getElementById(id);
@@ -127,6 +128,13 @@ $("again").onclick = () => { location.href = location.pathname; };
 
 function pickFile(file) {
   if (!file || active) return;
+  if ($("send-relay").checked && file.size > RELAY_MAX_FILE) {
+    // Don't start a code that can't work; let them untick the box or pick another file.
+    $("file").value = "";
+    status(`${file.name} (${fmtBytes(file.size)}) is too big to send with “Hide my IP address”. ` +
+      `${RELAY_LIMITS} Turn it off to send this file directly.`, "bad");
+    return;
+  }
   $("send-pick").hidden = true;
   $("send-info").hidden = false;
   $("send-file").textContent = `${file.name} (${fmtBytes(file.size)})`;

@@ -250,7 +250,7 @@ class LocalRelay:
         cls._binary = b
         return b
 
-    def __init__(self):
+    def __init__(self, **relay_env):
         self.dir = tempfile.mkdtemp(prefix="p2prelaycert-")
         self.cert = os.path.join(self.dir, "cert.pem")
         key = os.path.join(self.dir, "key.pem")
@@ -259,7 +259,7 @@ class LocalRelay:
                         "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         port = _free_port()
-        env = dict(os.environ, RELAY_ADDR=f"127.0.0.1:{port}")
+        env = dict(os.environ, RELAY_ADDR=f"127.0.0.1:{port}", **relay_env)
         self.proc = subprocess.Popen([self._build()], env=env, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         for _ in range(100):

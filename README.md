@@ -122,6 +122,8 @@ With `--relay` the tool skips STUN and hole punching entirely and sends the same
 
 With `send --long-code --relay`, the old relay flow is used: one 13-word code, and both sides must pass `--relay`.
 
+**Relay limits.** Relayed bytes cost the relay's operator money (cloud providers bill outgoing traffic), so the default relay carries **files up to 120 MB**, **512 MB per network per month**, and has a **monthly total**. A file over 120 MB is refused before anything is sent, with a message on both sides; if a limit is reached mid-transfer, both sides stop and say so (a dropped receive keeps its partial file for `--resume` as usual). Direct transfers have no limits: the short-code handshake still works when the relay's data limits are used up. Your own relay (`--relay-host`) can set its own limits; see [relay/README.md](relay/README.md).
+
 The file saves to the current directory. If a file with that name is already there, nothing is overwritten: like a browser download, it is saved as `name (1).ext`, then `name (2).ext`, and so on, and the receiver is told the new name before accepting.
 
 ## How it works
@@ -203,6 +205,7 @@ No `pip install`. No virtualenv. Just the one file.
 
 ## Limitations
 
+- **The default relay carries files up to 120 MB** (512 MB per network per month). Bigger files need a direct connection.
 - **Relaying the file is opt-in, not automatic.** If hole punching fails (symmetric NAT on both sides, CG-NAT, aggressive firewall), the connection fails; it does not switch to the relay on its own. Re-run with `--relay`, or use `-6` if both sides have IPv6 -- it sidesteps NAT entirely.
 - **Short codes need the relay as a meeting point.** If it is down, use `send --long-code`.
 - **Single file only.** To send a directory, tar/zip it first.

@@ -97,6 +97,18 @@ namespace P2PShellV2
         public const double RelayRetrySleep  = 0.25;
         public const double RelaySendTimeout = 8;
         public const double RelayBackoffMax  = 10;
+        // The relay refuses a transfer past 128 MB (both directions, headers
+        // and resends), 512 MB per network per month, and a monthly total.
+        // Files up to RelayMaxFile fit the per-transfer cap with room for
+        // resends; bigger ones are refused here instead of failing half way.
+        public const long   RelayMaxFile     = 120000000L;
+        public const string RelayLimitsText  =
+            "  The relay carries files up to 120 MB, 512 MB per network per month,\n" +
+            "  and has a monthly total; it's run on a tight budget.";
+        public const string RelayLimitHint   =
+            "  Send it directly instead (without --relay): add -6 if both sides\n" +
+            "  have IPv6, or try from a different network (home Wi-Fi rather\n" +
+            "  than a phone hotspot, VM, or office network).";
         public const int    DirectHintAfter  = 30;
         public const int    RelayCodeWords   = 13;
 
@@ -966,6 +978,8 @@ namespace P2PShellV2
         readonly string rid = U.Hex(U.Rand(16));
         // Set if the relay says another client already reads our mailbox.
         public volatile bool Conflict;
+        // Set if the relay refused data (HTTP 403): over one of its caps.
+        public volatile bool QuotaReached;
 
         public RelaySock(string token, string sendDir, string recvDir)
         {
@@ -1097,6 +1111,14 @@ namespace P2PShellV2
                             Wait(delay);
                             continue;
                         }
+                        if (status == 403)
+                        {
+                            // Over one of the relay's caps; the transfer loops stop.
+                            QuotaReached = true;
+                            U.V("  [relay] relay quota reached (HTTP 403)");
+                            Wait(Cfg.RelayRetrySleep * 4);
+                            break;
+                        }
                         // 400/413...: retrying won't help; drop and let the ARQ resend.
                         U.V("  [relay] send rejected (HTTP " + status + ")");
                         Wait(Cfg.RelayRetrySleep);
@@ -1141,6 +1163,13 @@ namespace P2PShellV2
                             Conflict = true;
                             delay = Cfg.RelayRetrySleep * 4;
                             U.V("  [relay] mailbox is being read by another client (HTTP 409)");
+                        }
+                        else if (status == 403)
+                        {
+                            // The session went over a cap (maybe on the other side's uploads).
+                            QuotaReached = true;
+                            delay = Cfg.RelayRetrySleep * 4;
+                            U.V("  [relay] relay quota reached (HTTP 403)");
                         }
                         else if (status == 429 || status == 503)
                         {
@@ -1573,6 +1602,27 @@ namespace P2PShellV2
     // ========================================================================
     internal static class Proto
     {
+        // True (after explaining) if the relay refused data because of its caps.
+        public static bool QuotaHit(IPktSock sock)
+        {
+            RelaySock r = sock as RelaySock;
+            if (r == null || !r.QuotaReached) return false;
+            U.Line("\n  Stopped: the relay's limit was reached.");
+            U.Line(Cfg.RelayLimitsText);
+            U.Line(Cfg.RelayLimitHint);
+            return true;
+        }
+
+        // Explains a peer's RELAY_LIMIT abort. Returns true if it was one.
+        public static bool PrintRelayAbort(string reason)
+        {
+            if (reason != "RELAY_LIMIT" && reason != "RELAY_QUOTA") return false;
+            U.Line("\n  The file can't go through the relay.");
+            U.Line(Cfg.RelayLimitsText);
+            U.Line(Cfg.RelayLimitHint);
+            return true;
+        }
+
         public static void SendAbort(IPktSock sock, Cipher c, IPEndPoint peer, string reason)
         {
             if (peer == null) return;
@@ -1786,6 +1836,21 @@ namespace P2PShellV2
             if (declined) { U.Line("\n  Receiver declined the transfer."); return false; }
             if (!acked) { U.Line("\n  Receiver did not respond to file info -- timed out."); return false; }
 
+            // The receiver can pick relay mode during the handshake, and a resume
+            // only sends the rest, so the size check happens here.
+            if (Cfg.UseRelay)
+            {
+                long remaining = filesize - Math.Min(resumeSeq * Cfg.ChunkSize, filesize);
+                if (remaining > Cfg.RelayMaxFile)
+                {
+                    U.Line("\n  " + U.Fmt(remaining) + " is too big to send through the relay.");
+                    U.Line(Cfg.RelayLimitsText);
+                    U.Line(Cfg.RelayLimitHint);
+                    SendAbort(sock, c, peer, "RELAY_LIMIT");
+                    return false;
+                }
+            }
+
             if (total == 0)
             {
                 for (int i = 0; i < 10; i++) { sock.SendTo(c.Encrypt(Cfg.T_DONE, Encoding.ASCII.GetBytes("DONE")), peer); Thread.Sleep(50); }
@@ -1841,6 +1906,7 @@ namespace P2PShellV2
                                "s. Receiver may have disconnected.");
                         return false;
                     }
+                    if (QuotaHit(sock)) return false;
 
                     while (nextSeq < total && sentTime.Count < (int)cwnd)
                     {
@@ -2164,7 +2230,8 @@ namespace P2PShellV2
                 if (pt == Cfg.T_ABORT)
                 {
                     string reason = pl.Length > 0 ? U.Printable(Encoding.UTF8.GetString(pl)) : "ABORT";
-                    U.Line("\n  Sender cancelled before transfer started (" + reason + ").");
+                    if (!PrintRelayAbort(reason))
+                        U.Line("\n  Sender cancelled before transfer started (" + reason + ").");
                     return null;
                 }
                 if (pt != Cfg.T_META || pl.Length == 0) continue;
@@ -2317,6 +2384,7 @@ namespace P2PShellV2
                         tmp.Close(); PartialSaved(working);
                         return null;
                     }
+                    if (QuotaHit(sock)) { tmp.Close(); PartialSaved(working); return null; }
                     byte[] raw; IPEndPoint addr;
                     if (!sock.Recv(0.25, out raw, out addr)) continue;
                     byte pt; byte[] pl;
@@ -2363,7 +2431,8 @@ namespace P2PShellV2
                     else if (pt == Cfg.T_ABORT)
                     {
                         string reason = pl.Length > 0 ? U.Printable(Encoding.UTF8.GetString(pl)) : "ABORT";
-                        U.Line("\n  Sender cancelled the transfer (" + reason + ").");
+                        if (!PrintRelayAbort(reason))
+                            U.Line("\n  Sender cancelled the transfer (" + reason + ").");
                         tmp.Close(); PartialSaved(working);
                         return null;
                     }
@@ -2694,6 +2763,13 @@ namespace P2PShellV2
             catch (Exception e) { U.Line("  Error: cannot stat file: " + e.Message); return 1; }
             U.Line("  File : " + filename);
             U.Line("  Size : " + U.Fmt(filesize));
+            if (Cfg.UseRelay && filesize > Cfg.RelayMaxFile)
+            {
+                U.Line("  Error: this file is too big to send through the relay.");
+                U.Line(Cfg.RelayLimitsText);
+                U.Line(Cfg.RelayLimitHint);
+                return 1;
+            }
             U.Line("  Hashing file...");
             string filehash;
             try { filehash = Proto.FileSha256(filepath); }

@@ -40,4 +40,21 @@ connects over HTTPS, so put TLS in front of it (Azure App Service does this).
   (comma-separated, default `https://share.nlpdf.site`). The CLI clients send
   no `Origin` header and are unaffected. Set it as an App Service app setting
   if the site lives elsewhere.
+- **Egress budget** (`budget.go`). Azure bills the data the relay sends out,
+  and a relayed transfer sends out about the whole file. Three caps, set as
+  App Service app settings:
+
+  | Setting | Default | Meaning |
+  |---|---|---|
+  | `RELAY_MONTHLY_MAX_GB` | `50` | Bytes the relay may send out per calendar month (UTC), all users together. 50 leaves the other half of Azure's free 100 GB for other apps in the subscription. `0` = no cap. |
+  | `RELAY_IP_MAX_MB` | `512` | Bytes one client IP (an IPv6 /64) may push through the relay per month. `0` = no cap. |
+  | `RELAY_SESSION_MAX_MB` | `128` | Bytes one transfer may push through the relay. `0` = no cap. |
+  | `RELAY_USAGE_FILE` | *(unset)* | Where to save the month's counts so restarts don't reset them, e.g. `/home/relay-usage.json`. Needs `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true`. Unset = memory only. |
+
+  Past a cap, `/send` returns `403 relay quota reached`, except for the first
+  256 KB of each session, which never count against anything. So short-code
+  handshakes, and therefore direct peer-to-peer transfers (which cost
+  nothing), keep working for everyone. Only relayed file data is refused.
+  The count includes a small per-response allowance for headers, so it errs
+  high; still set an Azure budget alert as a backstop.
 - Health check: `GET /healthz`.

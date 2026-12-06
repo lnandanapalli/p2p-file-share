@@ -75,6 +75,8 @@ export class RelayPipe {
     // direction poll it, so nobody else who learns the token can drain it.
     this.recvUrl = `${base}/relay/${token}/${recvDir}/recv?rid=${randomHex(16)}`;
     this.conflict = false;   // set if the relay says another client reads our mailbox
+    this.quotaReached = false;   // set if the relay refused data (403: over one of its caps)
+    this.onquota = null;
     this.queue = [];
     this.onpacket = null;
     this.closed = false;
@@ -84,6 +86,12 @@ export class RelayPipe {
     this.kind = "relay";
     this.sendLoop();
     this.recvLoop();
+  }
+
+  quota() {
+    if (this.quotaReached) return;
+    this.quotaReached = true;
+    if (this.onquota) this.onquota();
   }
 
   // Packets not yet accepted by the relay.
@@ -137,6 +145,7 @@ export class RelayPipe {
         }
         if (resp.ok) break;
         if (resp.status === 429 || resp.status === 503) { await sleep(backoff(resp)); continue; }
+        if (resp.status === 403) this.quota();
         break;      // 4xx: retrying won't help; the stream layer resends
       }
       this.posting = false;
@@ -162,6 +171,7 @@ export class RelayPipe {
       }
       if (!resp.ok) {
         if (resp.status === 409) this.conflict = true;
+        if (resp.status === 403) this.quota();     // the session went over a cap (maybe the peer's uploads)
         await sleep(resp.status === 429 || resp.status === 503 ? backoff(resp) : RETRY * 4);
         continue;
       }
@@ -279,6 +289,16 @@ const MSG = 0, ACK = 1;
 
 export class StreamError extends Error {}
 
+// The relay's caps (relay/budget.go): 128 MB per transfer counting resends
+// and overhead, 512 MB per network per month, and a monthly total. Files up
+// to RELAY_MAX_FILE fit inside the per-transfer cap.
+export const RELAY_MAX_FILE = 120 * 1000 * 1000;
+export const RELAY_LIMITS =
+  "The relay carries files up to 120 MB, 512 MB per network per month, and has a monthly total.";
+export const RELAY_LIMIT_HINT =
+  "Try again without “Hide my IP address”, or from a different network " +
+  "(home Wi-Fi rather than mobile data or an office network).";
+
 export class SecureStream {
   constructor(pipe, sendKey, recvKey, opts = {}) {
     this.pipe = pipe;
@@ -320,6 +340,7 @@ export class SecureStream {
     // Handle a closed channel only after packets already received (e.g. a
     // CANCEL) have been processed, so the peer's last message isn't lost.
     if ("onclose" in pipe) pipe.onclose = () => { this.rxChain = this.rxChain.then(() => this.fail("The connection closed.")); };
+    if ("onquota" in pipe) pipe.onquota = () => this.fail(`Stopped: the relay's limit was reached. ${RELAY_LIMITS} ${RELAY_LIMIT_HINT}`);
     this.stopTicks = every(() => this.tick(), 250);
   }
 

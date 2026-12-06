@@ -12,7 +12,8 @@
 //    that transport: META -> ACCEPT/DECLINE -> DATA... -> END -> DONE.
 
 import * as C from "./crypto.js";
-import { RelayPipe, RtcPipe, Mailbox, SecureStream, relayReachable } from "./transport.js";
+import { RelayPipe, RtcPipe, Mailbox, SecureStream, relayReachable,
+  RELAY_MAX_FILE, RELAY_LIMITS, RELAY_LIMIT_HINT } from "./transport.js";
 import { RELAY_URL, ICE_SERVERS } from "./config.js";
 import { sleep, setTimer, clearTimer } from "./timers.js";
 
@@ -34,6 +35,8 @@ const READ_BLOCK = 1024 * 1024;
 const WAIT_FOREVER = 3600 * 1000;
 const RESEND = 5000, REPLY_GAP = 1000;
 const ICE_GATHER_MAX = 3000, ICE_AFTER_SRFLX = 500, ANSWER_TIMEOUT = 30000, RTC_OPEN_TIMEOUT = 10000;
+
+const RELAY_LIMIT_REASON = "relay-limit";   // T_CANCEL payload: file too big for the relay
 
 export class CancelledError extends Error {
   constructor() { super("Cancelled."); }
@@ -256,6 +259,8 @@ export function startSend(file, opts, ui) {
   const ctl = { cancelled: false, stream: null, rdv: null };
   ctl.cancel = () => cancel(ctl);
   ctl.result = (async () => {
+    if (opts.relayOnly && file.size > RELAY_MAX_FILE)
+      throw new Error(`This file is too big to send with “Hide my IP address”. ${RELAY_LIMITS}`);
     if (!(await relayReachable(RELAY_URL))) throw new Error("Can't connect right now. Check your internet connection and try again.");
     const code = C.makeCode();
     const { nameplate, password } = C.parseCode(code);
@@ -279,6 +284,17 @@ export function startSend(file, opts, ui) {
       stream.onerror = (e) => inbox.fail(e);
       announceTransport(rdv, stream, decision);
       ui.connected(decision);
+
+      if (decision === "relay" && file.size > RELAY_MAX_FILE) {
+        // Tell the receiver why, then stop before sending anything big.
+        await stream.send(T_CANCEL, enc.encode(RELAY_LIMIT_REASON));
+        await stream.flush(5000).catch(() => {});
+        await stream.close();
+        const why = peerFlags & F_RELAY
+          ? "The receiver turned on “Hide my IP address”, so this file would have to go through the relay."
+          : opts.relayOnly ? "" : "The two browsers couldn't connect directly, so this file would have to go through the relay.";
+        throw new Error(`${why} ${RELAY_LIMITS} ${RELAY_LIMIT_HINT}`.trim());
+      }
 
       await stream.send(T_META, json({ name: file.name, size: file.size, type: file.type || "" }));
       ui.waitingAccept();
@@ -406,6 +422,8 @@ export function startReceive(codeText, opts, ui) {
       stream.onerror = (e) => inbox.fail(e);
 
       const first = await inbox.next();
+      if (first.type === T_CANCEL && dec.decode(first.payload) === RELAY_LIMIT_REASON)
+        throw new Error(`The file is too big to go through the relay, and a direct connection wasn't possible. ${RELAY_LIMITS} ${RELAY_LIMIT_HINT}`);
       if (first.type === T_CANCEL) throw new Error("The sender cancelled.");
       if (first.type !== T_META) throw new Error("Unexpected message from the sender.");
       meta = unjson(first.payload);

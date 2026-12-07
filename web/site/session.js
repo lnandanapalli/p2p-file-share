@@ -6,8 +6,10 @@
 // 2. Unless either side asked for "relay only", they swap WebRTC offer/answer
 //    sealed under the SPAKE2 key. That authenticates the DTLS fingerprints in
 //    the SDP, so the relay can't sit in the middle of the WebRTC connection.
-// 3. The SENDER decides the transport (WebRTC if its data channel opened in
-//    time, else the relay) and tells the receiver, so both always agree.
+// 3. The SENDER decides the transport and tells the receiver, so both always
+//    agree: WebRTC if its data channel opened in time; the relay only if
+//    either side asked for it; otherwise "none", and both stop. The relay is
+//    never used as an automatic fallback, because relayed bytes cost money.
 // 4. The file goes over a SecureStream (AES-GCM, ordered, acknowledged) on
 //    that transport: META -> ACCEPT/DECLINE -> DATA... -> END -> DONE.
 
@@ -34,6 +36,13 @@ export const CHUNK = 60 * 1024;   // + ~30 bytes framing must fit the relay batc
 const READ_BLOCK = 1024 * 1024;
 const WAIT_FOREVER = 3600 * 1000;
 const RESEND = 5000, REPLY_GAP = 1000;
+// Transport decision when WebRTC failed and neither side asked for the relay.
+const NO_TRANSPORT = "none";
+const DIRECT_FAILED =
+  "The two browsers couldn't connect directly (some networks, like mobile data, office " +
+  "Wi-Fi or VPNs, block it). Try again on another network, or start over with " +
+  "“Hide my IP address” turned on to send through the relay (files up to 120 MB).";
+
 const ICE_GATHER_MAX = 3000, ICE_AFTER_SRFLX = 500, ANSWER_TIMEOUT = 30000, RTC_OPEN_TIMEOUT = 10000;
 
 const RELAY_LIMIT_REASON = "relay-limit";   // T_CANCEL payload: file too big for the relay
@@ -239,6 +248,17 @@ function speedometer() {
   };
 }
 
+// WebRTC failed and nobody asked for the relay: say so through the mailbox for
+// a few seconds (the receiver is polling it), then leave.
+async function announceNoTransport(rdv) {
+  const pkt = await rdv.seal(K_TRANSPORT, enc.encode(NO_TRANSPORT));
+  for (let i = 0; i < 4; i++) {
+    rdv.sendPkts([pkt]);
+    await sleep(2000);
+  }
+  await rdv.close();
+}
+
 // Keep re-sending the transport decision until the receiver shows up on the
 // chosen transport, then leave the mailbox.
 async function announceTransport(rdv, stream, decision) {
@@ -275,7 +295,13 @@ export function startSend(file, opts, ui) {
       if (peerFlags === null) throw new Error("Nobody entered the code within an hour.");
       ui.status("Code verified. Connecting…");
 
-      let pipe = (myFlags | peerFlags) & F_RELAY ? null : await senderWebRtc(rdv);
+      const relayAsked = Boolean((myFlags | peerFlags) & F_RELAY);
+      let pipe = relayAsked ? null : await senderWebRtc(rdv);
+      if (!pipe && !relayAsked) {
+        // No automatic fallback to the relay: tell the receiver, then stop.
+        await announceNoTransport(rdv);
+        throw new Error(DIRECT_FAILED);
+      }
       const decision = pipe ? "webrtc" : "relay";
       if (!pipe) pipe = new RelayPipe(RELAY_URL, rdv.keys.relayToken, "s2r", "r2s");
       const stream = (ctl.stream = new SecureStream(pipe, rdv.keys.dataS2R, rdv.keys.dataR2S));
@@ -292,7 +318,7 @@ export function startSend(file, opts, ui) {
         await stream.close();
         const why = peerFlags & F_RELAY
           ? "The receiver turned on “Hide my IP address”, so this file would have to go through the relay."
-          : opts.relayOnly ? "" : "The two browsers couldn't connect directly, so this file would have to go through the relay.";
+          : "";
         throw new Error(`${why} ${RELAY_LIMITS} ${RELAY_LIMIT_HINT}`.trim());
       }
 
@@ -392,6 +418,12 @@ export function startReceive(codeText, opts, ui) {
           pc = null; rtcPipe = null;     // the sender times out and picks the relay
           answer = null;
         }
+      }
+
+      if (decision === NO_TRANSPORT) {
+        rtcDiag(pc, "sender couldn't connect directly");
+        try { pc && pc.close(); } catch {}
+        throw new Error(DIRECT_FAILED);
       }
 
       let pipe;

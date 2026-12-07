@@ -4,7 +4,7 @@ Send a file from one browser to another with a short code, nothing to install. T
 
 1. The sender opens the page, picks a file, and gets a code like `482193-apple-cactus-jungle` (plus a **Copy link** button: the link opens the receive page with the code filled in).
 2. The receiver opens the page, enters the code (or opens the link), and accepts the file.
-3. The file goes **directly between the two browsers** (WebRTC) when possible, otherwise **through the relay**. Either way it is end-to-end encrypted.
+3. The file goes **directly between the two browsers** (WebRTC). If that isn't possible, the transfer stops with an explanation; it goes **through the relay** only when either side turns on "Hide my IP address". Either way it is end-to-end encrypted.
 
 Plain HTML and JavaScript: no frameworks, no npm, no third-party code. The container is a small Go server with no dependencies either.
 
@@ -14,14 +14,14 @@ Plain HTML and JavaScript: no frameworks, no npm, no third-party code. The conta
 |---|---|
 | Meet | Both browsers poll the relay mailbox picked by the code's **number** (not secret). |
 | Verify the code | **SPAKE2** (RFC 9382, RFC 3526 2048-bit group) with the code's **words** as the password, plus key confirmation. A wrong code stops both sides. The relay only ever sees data derived from the number, so it can't test guesses offline; an attacker gets one live guess (about 1 in a billion). |
-| Connect | The WebRTC offer/answer is sent **encrypted under the SPAKE2 key**. That ties WebRTC's own encryption (DTLS) to the code, so the relay can't sit in the middle. The **sender** decides: WebRTC if its data channel opens within 10 s, otherwise the relay. It tells the receiver, so both always agree. |
+| Connect | The WebRTC offer/answer is sent **encrypted under the SPAKE2 key**. That ties WebRTC's own encryption (DTLS) to the code, so the relay can't sit in the middle. The **sender** decides: WebRTC if its data channel opens within 10 s; the relay only if either side asked for it; otherwise both stop. It tells the receiver, so both always agree. |
 | Transfer | Every message is encrypted with **AES-GCM** (separate key per direction), numbered and acknowledged, over whichever transport was chosen. The receiver accepts or declines first, and confirms when the file is saved. Over WebRTC the data channel is already reliable, so nothing is resent; over the relay, messages are resent only after everything queued has actually left the browser, so a slow uplink doesn't trigger resends of data that was never lost. |
 
 **Hide my IP address** (a checkbox on either side, "relay only") skips WebRTC: the other side then never learns your IP address. WebRTC normally reveals each side's IP address to the other, as any direct connection does.
 
-**Relay limits.** The relay carries files up to **120 MB** (512 MB per network per month, plus a monthly total; see `../relay/README.md`). The page refuses a bigger file with "Hide my IP address" on before showing a code; if the receiver hides its IP, or the browsers can't connect directly, a file over 120 MB is stopped before any data moves, with an explanation on both pages; and if the relay refuses data mid-transfer (HTTP 403), both pages stop and say why.
+**Relay limits.** The relay carries files up to **120 MB** (512 MB per network per month, plus a monthly total; see `../relay/README.md`). The page refuses a bigger file with "Hide my IP address" on before showing a code; if the receiver hides its IP, a file over 120 MB is stopped before any data moves, with an explanation on both pages; and if the relay refuses data mid-transfer (HTTP 403), both pages stop and say why.
 
-There is no TURN server: when two networks can't connect directly, the relay plays that role, with the same end-to-end encryption.
+There is no TURN server and no automatic fallback: relayed bytes cost the operator money, so the relay is used only when a user asks for it with "Hide my IP address".
 
 ## Deploying
 

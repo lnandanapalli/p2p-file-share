@@ -31,11 +31,14 @@ const browser = await chromium.launch({
 });
 const errors = [];
 
-async function page(name) {
+async function page(name, { noWebRtc = false } = {}) {
   const ctx = await browser.newContext({ acceptDownloads: true });
   const p = await ctx.newPage();
   p.on("pageerror", (e) => errors.push(`${name}: ${e.message}`));
   await p.addInitScript(() => { delete window.showSaveFilePicker; });   // in-memory download path
+  if (noWebRtc) await p.addInitScript(() => {                           // simulate a network that blocks WebRTC
+    window.RTCPeerConnection = function () { throw new Error("WebRTC blocked for this test"); };
+  });
   await p.goto(WEB);
   return p;
 }
@@ -63,6 +66,29 @@ async function transfer(mode) {
   const want = mode === "relay" ? "the relay" : "WebRTC";
   if (!transport.some((t) => t.includes(want))) throw new Error(`${mode}: expected ${want}, saw ${transport}`);
   console.log(`ok - ${mode}: 5 MB transferred, identical (${transport[0]})`);
+  await snd.context().close(); await rcv.context().close();
+}
+
+// WebRTC can't connect and nobody asked for the relay: no silent fallback,
+// both sides stop and suggest "Hide my IP address".
+async function noFallback() {
+  const snd = await page("sender", { noWebRtc: true }), rcv = await page("receiver");
+  const transport = [];
+  snd.on("console", (m) => { if (/Connected via/.test(m.text())) transport.push(m.text()); });
+  await snd.setInputFiles("#file", payload);
+  await snd.waitForSelector("#code-box:not([hidden])");
+  const code = await snd.textContent("#code");
+  await rcv.click("#tab-recv");
+  await rcv.fill("#code-input", code);
+  await rcv.click("#recv-btn");
+  await snd.waitForSelector("#status.bad", { timeout: 60000 });
+  await rcv.waitForSelector("#status.bad", { timeout: 60000 });
+  for (const [who, p] of [["sender", snd], ["receiver", rcv]]) {
+    const msg = await p.textContent("#status");
+    if (!/couldn't connect directly/.test(msg)) throw new Error(`no fallback (${who}): unexpected message ${msg}`);
+  }
+  if (transport.length) throw new Error(`no fallback: a transport was used anyway: ${transport}`);
+  console.log("ok - WebRTC blocked, no Hide my IP: both sides stop, nothing relayed");
   await snd.context().close(); await rcv.context().close();
 }
 
@@ -120,6 +146,7 @@ async function tooBigForRelayReceiver() {
 try {
   await transfer("relay");
   await transfer("webrtc");
+  await noFallback();
   await wrongCode();
   await tooBigForRelaySender();
   await tooBigForRelayReceiver();

@@ -1,8 +1,12 @@
 name: CI
 
+# Pushes to main run these checks inside release.yml, on the exact commit it
+# is about to publish and deploy, so they run once per commit there.
 on:
-  push:                 # every branch
+  push:
+    branches-ignore: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:

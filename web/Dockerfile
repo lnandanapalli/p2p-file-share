@@ -1,4 +1,4 @@
-# Build stage: ACR builds on linux/amd64, so Go compiles natively for it.
+# Build stage. The image is built for linux/amd64 (Azure App Service).
 FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod main.go ./

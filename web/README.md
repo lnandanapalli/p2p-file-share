@@ -25,7 +25,7 @@ There is no TURN server: when two networks can't connect directly, the relay pla
 
 ## Deploying
 
-Runs as a container on the same App Service plan as the relay (one Linux plan can host any number of apps).
+Runs as a container on the same App Service plan as the relay (one Linux plan can host any number of apps). Pushes to `main` publish both images to GitHub Container Registry and can deploy them; see [docs/deployment.md](../docs/deployment.md).
 
 ### 1. Relay
 

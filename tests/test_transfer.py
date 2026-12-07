@@ -195,5 +195,82 @@ class ThroughRelay(unittest.TestCase):
         self.run_pair(pwsh_cmd("send", self.d.name, *self.host()), python_cmd("recv", *self.host()))
 
 
+
+def _sparse_file(dirs, size):
+    """Replace the test file with a sparse one of `size` bytes (cheap on disk)."""
+    with open(os.path.join(dirs.send, dirs.name), "wb") as f:
+        f.truncate(size)
+
+
+@unittest.skipUnless(LocalRelay.available(), "needs Go (or P2P_RELAY_BIN) and openssl")
+class RelayLimits(unittest.TestCase):
+    """The relay's caps (relay/budget.go) and how the clients report them."""
+
+    @classmethod
+    def setUpClass(cls):
+        # 1 MB per transfer, so a 3 MB file runs into the cap mid-transfer.
+        cls.relay = LocalRelay(RELAY_SESSION_MAX_MB="1")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.relay.close()
+
+    def setUp(self):
+        self.d = Dirs(3_000_000)
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def host(self):
+        return ("--relay-host", self.relay.host)
+
+    def check_cap_stops_transfer(self, send_cmd, recv_cmd):
+        snd, rcv = short_code_transfer(send_cmd, recv_cmd, self.d, env=self.relay.env(), timeout=120)
+        self.assertNotEqual(snd.p.returncode, 0, snd.out[-2000:])
+        self.assertNotEqual(rcv.p.returncode, 0, rcv.out[-2000:])
+        self.assertIn("relay's limit was reached", snd.out + rcv.out)
+
+    def test_cap_stops_transfer_python(self):
+        self.check_cap_stops_transfer(python_cmd("send", self.d.name, "--relay", *self.host()),
+                                      python_cmd("recv", *self.host()))
+
+    @skip_without_pwsh
+    def test_cap_stops_transfer_powershell(self):
+        self.check_cap_stops_transfer(pwsh_cmd("send", self.d.name, "--relay", *self.host()),
+                                      pwsh_cmd("recv", *self.host()))
+
+    def check_too_big_up_front(self, cmd):
+        _sparse_file(self.d, 121_000_000)
+        snd = Proc(cmd("send", self.d.name, "--relay", *self.host()), self.d.send, self.relay.env())
+        try:
+            self.assertEqual(snd.wait(60), 1, snd.out[-2000:])
+        finally:
+            snd.kill()
+        self.assertIn("too big to send through the relay", snd.out)
+
+    def test_too_big_for_relay_up_front_python(self):
+        self.check_too_big_up_front(python_cmd)
+
+    @skip_without_pwsh
+    def test_too_big_for_relay_up_front_powershell(self):
+        self.check_too_big_up_front(pwsh_cmd)
+
+    def check_receiver_picks_relay(self, send_cmd, recv_cmd):
+        _sparse_file(self.d, 121_000_000)
+        snd, rcv = short_code_transfer(send_cmd, recv_cmd, self.d, env=self.relay.env(), timeout=120)
+        self.assertNotEqual(snd.p.returncode, 0, snd.out[-2000:])
+        self.assertIn("too big to send through the relay", snd.out)
+        self.assertIn("can't go through the relay", rcv.out)
+
+    def test_receiver_picks_relay_for_big_file_python(self):
+        self.check_receiver_picks_relay(python_cmd("send", self.d.name, *self.host()),
+                                        python_cmd("recv", "--relay", *self.host()))
+
+    @skip_without_pwsh
+    def test_receiver_picks_relay_for_big_file_powershell(self):
+        self.check_receiver_picks_relay(pwsh_cmd("send", self.d.name, *self.host()),
+                                        pwsh_cmd("recv", "--relay", *self.host()))
+
+
 if __name__ == "__main__":
     unittest.main()

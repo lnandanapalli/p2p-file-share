@@ -309,6 +309,24 @@ type session struct {
 	r2s     *direction // receiver -> sender
 	mu      sync.Mutex
 	touched time.Time
+
+	// pushed counts bytes this session has sent through the relay (both
+	// directions), for the per-session cap in budget.go.
+	pushed atomic.Int64
+
+	// capped is set once a push was refused for being over a cap. From then
+	// on /recv answers 403 too (after delivering anything still queued), so
+	// the other side learns the transfer is over instead of waiting it out:
+	// its own small messages may never push past the cap to tell it.
+	capped atomic.Bool
+}
+
+// capSession marks s as over a cap and wakes any waiting polls.
+func (s *session) capSession() {
+	if !s.capped.Swap(true) {
+		s.s2r.wake()
+		s.r2s.wake()
+	}
 }
 
 func (s *session) touch() {
@@ -370,6 +388,7 @@ func sweepLoop() {
 
 		reqLimiter.sweep(5 * time.Minute)
 		newSessLimiter.sweep(5 * time.Minute)
+		egress.save()
 
 		// If most traffic has no usable X-Client-IP, the header name has
 		// probably changed (e.g. a CDN/Front Door was added in front).
@@ -561,7 +580,7 @@ func relayHandler(w http.ResponseWriter, r *http.Request) {
 	d := pickDirection(s, dir)
 
 	if isSend {
-		handleSend(w, r, d)
+		handleSend(w, r, ip, s, d)
 		return
 	}
 
@@ -579,10 +598,10 @@ func relayHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releasePoll(ip)
-	handleRecv(w, r, d)
+	handleRecv(w, r, s, d)
 }
 
-func handleSend(w http.ResponseWriter, r *http.Request, d *direction) {
+func handleSend(w http.ResponseWriter, r *http.Request, ip string, s *session, d *direction) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBatchBytes+1))
 	if err != nil {
 		http.Error(w, "read error", http.StatusBadRequest)
@@ -601,6 +620,18 @@ func handleSend(w http.ResponseWriter, r *http.Request, d *direction) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	added := int64(0)
+	for _, p := range packets {
+		added += int64(len(p))
+	}
+	before := s.pushed.Load()
+	if !egress.allowPush(ip, before, added) {
+		// Monthly, per-IP or per-transfer relay budget used up. Not 429/503,
+		// so clients don't keep retrying the same batch.
+		s.capSession()
+		http.Error(w, "relay quota reached", http.StatusForbidden)
+		return
+	}
 	if !d.push(packets) {
 		// Queue full (per-direction or global), or session closed — peer
 		// isn't draining fast enough, or abandoned. Caller's own ARQ will
@@ -608,14 +639,24 @@ func handleSend(w http.ResponseWriter, r *http.Request, d *direction) {
 		http.Error(w, "queue full", http.StatusServiceUnavailable)
 		return
 	}
+	s.pushed.Add(added)
+	egress.recordPush(ip, before, added)
 	w.WriteHeader(http.StatusOK)
+}
+
+// writeBatch sends a /recv response and counts it against the egress budget.
+func writeBatch(w http.ResponseWriter, packets [][]byte) {
+	body := encodeBatch(packets)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Write(body)
+	egress.addSent(len(body) + respOverhead)
 }
 
 // handleRecv is a long-poll: it returns as soon as packets are queued,
 // or an empty batch after longPollTimeout, or silently if the client
 // disconnects. It sleeps on a channel instead of polling a timer, so
 // packets are delivered immediately and no CPU is spent while waiting.
-func handleRecv(w http.ResponseWriter, r *http.Request, d *direction) {
+func handleRecv(w http.ResponseWriter, r *http.Request, s *session, d *direction) {
 	ctx := r.Context()
 	timer := time.NewTimer(longPollTimeout)
 	defer timer.Stop()
@@ -628,8 +669,11 @@ func handleRecv(w http.ResponseWriter, r *http.Request, d *direction) {
 			return
 		}
 		if packets := d.drain(); packets != nil {
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Write(encodeBatch(packets))
+			writeBatch(w, packets)
+			return
+		}
+		if s.capped.Load() {
+			http.Error(w, "relay quota reached", http.StatusForbidden)
 			return
 		}
 		select {
@@ -638,8 +682,7 @@ func handleRecv(w http.ResponseWriter, r *http.Request, d *direction) {
 		case <-timer.C:
 			// Nothing arrived within the poll window — return an empty
 			// batch (count=0), not an error. The client just calls again.
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Write(encodeBatch(nil))
+			writeBatch(w, nil)
 			return
 		case <-ctx.Done():
 			// Client disconnected. Returning here frees its poll slot
@@ -684,5 +727,8 @@ func main() {
 		origins = append(origins, o)
 	}
 	log.Printf("relay listening on %s (browser origins allowed: %s)", addr, strings.Join(origins, ", "))
+	month, sent := egress.snapshot()
+	log.Printf("egress budget: %d / %d bytes used in %s (per-transfer cap %d, per-IP monthly cap %d, usage file %q; 0 = unlimited)",
+		sent, egress.monthlyMax, month, egress.sessionMax, egress.ipMax, egress.file)
 	log.Fatal(srv.ListenAndServe())
 }

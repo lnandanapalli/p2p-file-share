@@ -19,6 +19,8 @@ Plain HTML and JavaScript: no frameworks, no npm, no third-party code. The conta
 
 **Hide my IP address** (a checkbox on either side, "relay only") skips WebRTC: the other side then never learns your IP address. WebRTC normally reveals each side's IP address to the other, as any direct connection does.
 
+**Relay limits.** The relay carries files up to **120 MB** (512 MB per network per month, plus a monthly total; see `../relay/README.md`). The page refuses a bigger file with "Hide my IP address" on before showing a code; if the receiver hides its IP, or the browsers can't connect directly, a file over 120 MB is stopped before any data moves, with an explanation on both pages; and if the relay refuses data mid-transfer (HTTP 403), both pages stop and say why.
+
 There is no TURN server: when two networks can't connect directly, the relay plays that role, with the same end-to-end encryption.
 
 ## Deploying

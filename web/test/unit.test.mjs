@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import * as C from "../site/crypto.js";
-import { SecureStream, RtcPipe } from "../site/transport.js";
+import { SecureStream, RtcPipe, RelayPipe } from "../site/transport.js";
 
 const enc = new TextEncoder();
 
@@ -159,4 +159,50 @@ test("RtcPipe never overfills the data channel buffer", () => {
   dc.bufferedAmount = 0;
   listeners.bufferedamountlow();
   assert.ok(dc.sent > before);
+});
+
+// ---- relay caps ---------------------------------------------------------------
+
+test("a relay 403 (over a cap) stops the stream with an explanation", async () => {
+  const [k1, k2] = await keys();
+  const pipe = { kind: "relay", backlog: 0, onpacket: null, onquota: null, close: async () => {}, send() {} };
+  const s = new SecureStream(pipe, k1, k2);
+  let reported = null;
+  s.onerror = (e) => { reported = e.message; };
+  pipe.onquota();
+  assert.match(reported, /relay's limit was reached/);
+  assert.match(reported, /120 MB/);
+  await assert.rejects(s.send(4, new Uint8Array([1])));
+  await s.close(0);
+});
+
+test("RelayPipe reports a 403 from the relay, on send and on receive", async () => {
+  const realFetch = globalThis.fetch, realSetTimeout = globalThis.setTimeout;
+  // The pipe's long request timeouts would keep the test process alive.
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const t = realSetTimeout(fn, ms, ...args);
+    if (ms > 1000) t.unref();
+    return t;
+  };
+  try {
+    for (const which of ["send", "recv"]) {
+      globalThis.fetch = async (url, init) => {
+        const isSend = init && init.method === "POST";
+        if ((which === "send") === isSend) return new Response("relay quota reached", { status: 403 });
+        await new Promise((r) => setTimeout(r, 50));
+        return new Response(new Uint8Array([0, 0]), { status: 200 });   // empty batch
+      };
+      const p = new RelayPipe("http://relay.test", "t".repeat(32), "s2r", "r2s");
+      let told = false;
+      p.onquota = () => { told = true; };
+      if (which === "send") p.send(new Uint8Array(10));
+      for (let i = 0; i < 40 && !told; i++) await new Promise((r) => setTimeout(r, 25));
+      await p.close(0);
+      assert.ok(told, `403 on ${which} not reported`);
+      assert.ok(p.quotaReached);
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+  }
 });

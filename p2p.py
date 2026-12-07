@@ -138,6 +138,16 @@ _DIRECT_HINT = ("\n  Taking a while. If this keeps failing (strict NAT, CG-NAT, 
                 "  run BOTH sides again with --relay to connect through the relay instead.")
 RELAY_SEND_TIMEOUT = 8       # seconds; sends are short, so a dead path is noticed fast
 RELAY_BACKOFF_MAX  = 10      # seconds; cap on how long a 429/503 Retry-After is honored
+# The relay refuses a transfer past 128 MB (that counts both directions,
+# headers and resends), 512 MB per network per month, and a monthly total.
+# Files up to RELAY_MAX_FILE fit inside the per-transfer cap with room for
+# resends; bigger ones are refused here instead of failing half way.
+RELAY_MAX_FILE     = 120 * 1000 * 1000
+RELAY_LIMITS_TEXT  = ("The relay carries files up to 120 MB, 512 MB per network per month,\n"
+                      "  and has a monthly total; it's run on a tight budget.")
+RELAY_LIMIT_HINT   = ("Send it directly instead (without --relay): add -6 if both sides\n"
+                      "  have IPv6, or try from a different network (home Wi-Fi rather\n"
+                      "  than a phone hotspot, VM, or office network).")
 # Connection reuse (keep-alive). Safe by design: any error discards the
 # connection, idle/old connections are never trusted, and a stale one is
 # retried once on a fresh connection. Set RELAY_REUSE_CONN = False to go
@@ -1483,6 +1493,7 @@ class RelaySocket:
         self._stop  = threading.Event()
         self._closing = False
         self.conflict = False   # set if the relay says another client owns our mailbox
+        self.quota_reached = False   # set if the relay refused data (HTTP 403, over a cap)
         self._send_thread = threading.Thread(target=self._send_loop, daemon=True)
         self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
         self._send_thread.start()
@@ -1567,6 +1578,13 @@ class RelaySocket:
                                 f"backing off {delay:.1f}s")
                         self._stop.wait(delay)
                         continue
+                    if status == 403:
+                        # Over one of the relay's caps. Retrying won't help;
+                        # the transfer loops see this flag and stop.
+                        self.quota_reached = True
+                        _vprint("  [relay] relay quota reached (HTTP 403)")
+                        self._stop.wait(RELAY_RETRY_SLEEP * 4)
+                        break
                     # Anything else (400/413...) won't succeed on retry; drop
                     # it and let the ARQ layer resend.
                     _vprint(f"  [relay] send rejected (HTTP {status})")
@@ -1599,6 +1617,12 @@ class RelaySocket:
                         self.conflict = True
                         delay = RELAY_RETRY_SLEEP * 4
                         _vprint("  [relay] mailbox is being read by another client (HTTP 409)")
+                    elif status == 403:
+                        # The session went over one of the relay's caps
+                        # (possibly on the other side's uploads).
+                        self.quota_reached = True
+                        delay = RELAY_RETRY_SLEEP * 4
+                        _vprint("  [relay] relay quota reached (HTTP 403)")
                     elif status in (429, 503):
                         delay = _relay_backoff(retry_after)
                         _vprint(f"  [relay] recv throttled (HTTP {status}), "
@@ -1891,6 +1915,26 @@ def _send_data_pkt(sock, peer, cipher, seq, chunk):
         pass   # retransmit will cover it
 
 
+def _relay_quota_hit(sock):
+    """True (after explaining) if the relay refused data because of its caps."""
+    if not getattr(sock, "quota_reached", False):
+        return False
+    print("\n  Stopped: the relay's limit was reached.")
+    print("  " + RELAY_LIMITS_TEXT)
+    print("  " + RELAY_LIMIT_HINT)
+    return True
+
+
+def _print_relay_abort(reason):
+    """Explain a peer's RELAY_LIMIT abort. Returns True if it was one."""
+    if reason not in ("RELAY_LIMIT", "RELAY_QUOTA"):
+        return False
+    print("\n  The file can't go through the relay.")
+    print("  " + RELAY_LIMITS_TEXT)
+    print("  " + RELAY_LIMIT_HINT)
+    return True
+
+
 def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
                        connect_timeout=CONNECT_TIMEOUT):
     """
@@ -1975,6 +2019,17 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
         print("\n  Receiver did not respond to file info -- timed out.")
         return False
 
+    # The relay mode can be picked by the receiver during the handshake, and a
+    # resume only sends the rest, so the size check happens here.
+    if USE_RELAY:
+        remaining = filesize - min(resume_seq * CHUNK_SIZE, filesize)
+        if remaining > RELAY_MAX_FILE:
+            print(f"\n  {_fmt(remaining)} is too big to send through the relay.")
+            print("  " + RELAY_LIMITS_TEXT)
+            print("  " + RELAY_LIMIT_HINT)
+            _send_abort_signal(sock, cipher, peer, "RELAY_LIMIT")
+            return False
+
     if total_chunks == 0:
         # Empty file -- just signal DONE
         for _ in range(10):
@@ -2051,6 +2106,8 @@ def send_file_reliable(sock, peer, cipher, filepath, filesize, filehash,
             elif last_progress_t is not None and now - last_progress_t > STALL_TIMEOUT:
                 print(f"\n  Transfer stalled -- no progress for {STALL_TIMEOUT}s. "
                       f"Receiver may have disconnected.")
+                return False
+            if _relay_quota_hit(sock):
                 return False
 
             # ---- Fill the send window ---------------------------------------
@@ -2225,7 +2282,8 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
             pass   # late punch reply -- ignore (DH already done)
         elif ptype == T_ABORT:
             reason = _printable(payload.decode("utf-8", "replace")) if payload else "ABORT"
-            print(f"\n  Sender cancelled before transfer started ({reason}).")
+            if not _print_relay_abort(reason):
+                print(f"\n  Sender cancelled before transfer started ({reason}).")
             return None
         elif ptype == T_META and payload:
             try:
@@ -2386,6 +2444,10 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 tmp.close()
                 _partial_saved_msg(working_path)
                 return None
+            if _relay_quota_hit(sock):
+                tmp.close()
+                _partial_saved_msg(working_path)
+                return None
 
             try:
                 ready = select.select([sock], [], [], 1.0)
@@ -2452,7 +2514,8 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
 
             elif ptype == T_ABORT:
                 reason = _printable(payload.decode("utf-8", "replace")) if payload else "ABORT"
-                print(f"\n  Sender cancelled the transfer ({reason}).")
+                if not _print_relay_abort(reason):
+                    print(f"\n  Sender cancelled the transfer ({reason}).")
                 tmp.close()
                 _partial_saved_msg(working_path)
                 return None
@@ -3043,6 +3106,12 @@ def cmd_send(filepath, connect_timeout=CONNECT_TIMEOUT, long_code=False):
 
     print(f"  File : {filename}")
     print(f"  Size : {_fmt(filesize)}")
+
+    if USE_RELAY and filesize > RELAY_MAX_FILE:
+        print("  Error: this file is too big to send through the relay.")
+        print("  " + RELAY_LIMITS_TEXT)
+        print("  " + RELAY_LIMIT_HINT)
+        sys.exit(1)
 
     # ---- Hash the file before binding the socket ----------------------------
     print("  Hashing file...")

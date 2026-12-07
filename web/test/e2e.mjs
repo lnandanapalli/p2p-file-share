@@ -4,10 +4,11 @@
 //   WEB_URL=http://127.0.0.1:9090 node web/test/e2e.mjs
 //
 // Needs Playwright with Chromium. PLAYWRIGHT_DIR may point at a folder whose
-// node_modules holds it (CI installs it outside the repo).
+// node_modules holds it (CI installs it outside the repo). CHROME_PATH may
+// point at an installed Chrome/Chromium instead of Playwright's download.
 import { createRequire } from "node:module";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,8 +20,15 @@ const dir = mkdtempSync(join(tmpdir(), "p2pweb-"));
 const payload = join(dir, "payload.bin");
 writeFileSync(payload, randomBytes(5 * 1024 * 1024));
 const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
+// Bigger than the relay's 120 MB file limit; sparse, so it costs no disk.
+const bigFile = join(dir, "big.bin");
+writeFileSync(bigFile, "");
+truncateSync(bigFile, 121_000_000);
 
-const browser = await chromium.launch({ args: ["--disable-features=WebRtcHideLocalIpsWithMdns"] });
+const browser = await chromium.launch({
+  args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
+  executablePath: process.env.CHROME_PATH || undefined,
+});
 const errors = [];
 
 async function page(name) {
@@ -75,10 +83,46 @@ async function wrongCode() {
   await snd.context().close(); await rcv.context().close();
 }
 
+// "Hide my IP" on the sender with a file over the relay's limit: refused
+// before any code is shown.
+async function tooBigForRelaySender() {
+  const snd = await page("sender");
+  await snd.check("#send-relay", { force: true });
+  await snd.setInputFiles("#file", bigFile);
+  await snd.waitForSelector("#status.bad", { timeout: 10000 });
+  const msg = await snd.textContent("#status");
+  if (!/too big to send with “Hide my IP address”/.test(msg)) throw new Error(`sender relay limit: unexpected message ${msg}`);
+  if (!(await snd.isHidden("#code-box"))) throw new Error("sender relay limit: a code was shown anyway");
+  console.log("ok - Hide my IP + 121 MB file: refused up front");
+  await snd.context().close();
+}
+
+// The receiver hides its IP, so the sender's big file would need the relay:
+// both sides stop with an explanation before any data moves.
+async function tooBigForRelayReceiver() {
+  const snd = await page("sender"), rcv = await page("receiver");
+  await snd.setInputFiles("#file", bigFile);
+  await snd.waitForSelector("#code-box:not([hidden])");
+  const code = await snd.textContent("#code");
+  await rcv.click("#tab-recv");
+  await rcv.check("#recv-relay", { force: true });
+  await rcv.fill("#code-input", code);
+  await rcv.click("#recv-btn");
+  await snd.waitForSelector("#status.bad", { timeout: 60000 });
+  await rcv.waitForSelector("#status.bad", { timeout: 60000 });
+  const s = await snd.textContent("#status"), r = await rcv.textContent("#status");
+  if (!/receiver turned on “Hide my IP address”/.test(s)) throw new Error(`receiver relay limit (sender): ${s}`);
+  if (!/too big to go through the relay/.test(r)) throw new Error(`receiver relay limit (receiver): ${r}`);
+  console.log("ok - receiver hides IP + 121 MB file: both sides stop and explain");
+  await snd.context().close(); await rcv.context().close();
+}
+
 try {
   await transfer("relay");
   await transfer("webrtc");
   await wrongCode();
+  await tooBigForRelaySender();
+  await tooBigForRelayReceiver();
   if (errors.length) throw new Error(`page errors:\n${errors.join("\n")}`);
   console.log("all browser tests passed");
 } catch (e) {

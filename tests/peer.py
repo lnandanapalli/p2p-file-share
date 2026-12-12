@@ -15,6 +15,7 @@ the machine. Everything else is the real code path.
 import heapq
 import importlib.util
 import os
+import queue
 import random
 import socket as _socket
 import struct
@@ -57,32 +58,35 @@ if loss or drop_last_ack:
 delay = float(os.environ.get("P2P_DELAY", "0") or 0)
 if delay:
     class _DelayQueue:
+        # The main thread only hands packets over with SimpleQueue.put, which
+        # is safe even if Ctrl+C lands in the middle of it. A Condition shared
+        # with the main thread was not: a KeyboardInterrupt inside notify()
+        # could leave it broken, and the next send (the receiver's CANCEL)
+        # failed with "release unlocked lock" (seen on Python 3.8 in CI).
         def __init__(self):
-            self._heap, self._n = [], 0
-            self._cv = threading.Condition()
+            self._in = queue.SimpleQueue()
             threading.Thread(target=self._run, daemon=True).start()
 
         def put(self, when, fn):
-            with self._cv:
-                self._n += 1
-                heapq.heappush(self._heap, (when, self._n, fn))
-                self._cv.notify()
+            self._in.put((when, fn))
 
         def _run(self):
+            heap, n = [], 0
             while True:
-                with self._cv:
-                    while not self._heap:
-                        self._cv.wait()
-                    when, _, fn = self._heap[0]
-                    wait = when - time.time()
-                    if wait > 0:
-                        self._cv.wait(wait)
-                        continue
-                    heapq.heappop(self._heap)
+                timeout = max(0.0, heap[0][0] - time.time()) if heap else None
                 try:
-                    fn()
-                except OSError:
+                    when, fn = self._in.get(timeout=timeout)
+                    n += 1
+                    heapq.heappush(heap, (when, n, fn))
+                except queue.Empty:
                     pass
+                now = time.time()
+                while heap and heap[0][0] <= now:
+                    _, _, fn = heapq.heappop(heap)
+                    try:
+                        fn()
+                    except OSError:
+                        pass
 
     _queue = _DelayQueue()
 

@@ -10,8 +10,9 @@
 //    agree: WebRTC if its data channel opened in time; the relay only if
 //    either side asked for it; otherwise "none", and both stop. The relay is
 //    never used as an automatic fallback, because relayed bytes cost money.
-// 4. The file goes over a SecureStream (AES-GCM, ordered, acknowledged) on
-//    that transport: META -> ACCEPT/DECLINE -> DATA... -> END -> DONE.
+// 4. The file or text goes over a SecureStream (AES-GCM, ordered,
+//    acknowledged) on that transport: META -> ACCEPT/DECLINE -> DATA... ->
+//    END -> DONE. Text is accepted without asking.
 
 import * as C from "./crypto.js";
 import { RelayPipe, RtcPipe, Mailbox, SecureStream, relayReachable,
@@ -41,9 +42,15 @@ const NO_TRANSPORT = "none";
 const DIRECT_FAILED =
   "The two browsers couldn't connect directly (some networks, like mobile data, office " +
   "Wi-Fi or VPNs, block it). Try again on another network, or start over with " +
-  "“Hide my IP address” turned on to send through the relay (files up to 120 MB).";
+  "“Use relay” turned on to send through the relay (files up to 120 MB).";
 
 const ICE_GATHER_MAX = 3000, ICE_AFTER_SRFLX = 500, ANSWER_TIMEOUT = 30000, RTC_OPEN_TIMEOUT = 10000;
+
+// Transport decisions the sender announces.
+export const D_WEBRTC = "webrtc", D_RELAY = "relay";
+
+// Text bigger than this isn't text; send it as a file.
+export const MAX_TEXT = 1024 * 1024;
 
 const RELAY_LIMIT_REASON = "relay-limit";   // T_CANCEL payload: file too big for the relay
 
@@ -273,14 +280,22 @@ async function announceTransport(rdv, stream, decision) {
 
 // ---- send ---------------------------------------------------------------------------
 
+// item: { kind: "file", file } or { kind: "text", text }
+// opts: { relayOnly: send through the relay instead of connecting directly }
 // ui: { code(code), status(text), hint(text), connected(kind), waitingAccept(),
 //       progress(done, total, bytesPerSec), done(text) }
-export function startSend(file, opts, ui) {
+export function startSend(item, opts, ui) {
+  const isText = item.kind === "text";
+  const file = isText ? new Blob([enc.encode(item.text)]) : item.file;
+  const meta = isText
+    ? { kind: "text", name: "text", size: file.size, type: "text/plain" }
+    : { kind: "file", name: file.name, size: file.size, type: file.type || "" };
+  if (isText && file.size > MAX_TEXT) throw new Error("That's too much text. Send it as a file instead.");
   const ctl = { cancelled: false, stream: null, rdv: null };
   ctl.cancel = () => cancel(ctl);
   ctl.result = (async () => {
     if (opts.relayOnly && file.size > RELAY_MAX_FILE)
-      throw new Error(`This file is too big to send with “Hide my IP address”. ${RELAY_LIMITS}`);
+      throw new Error(`This file is too big to send with “Use relay”. ${RELAY_LIMITS}`);
     if (!(await relayReachable(RELAY_URL))) throw new Error("Can't connect right now. Check your internet connection and try again.");
     const code = C.makeCode();
     const { nameplate, password } = C.parseCode(code);
@@ -302,7 +317,7 @@ export function startSend(file, opts, ui) {
         await announceNoTransport(rdv);
         throw new Error(DIRECT_FAILED);
       }
-      const decision = pipe ? "webrtc" : "relay";
+      const decision = pipe ? D_WEBRTC : D_RELAY;
       if (!pipe) pipe = new RelayPipe(RELAY_URL, rdv.keys.relayToken, "s2r", "r2s");
       const stream = (ctl.stream = new SecureStream(pipe, rdv.keys.dataS2R, rdv.keys.dataR2S));
       const inbox = new Inbox();
@@ -311,18 +326,18 @@ export function startSend(file, opts, ui) {
       announceTransport(rdv, stream, decision);
       ui.connected(decision);
 
-      if (decision === "relay" && file.size > RELAY_MAX_FILE) {
+      if (decision === D_RELAY && file.size > RELAY_MAX_FILE) {
         // Tell the receiver why, then stop before sending anything big.
         await stream.send(T_CANCEL, enc.encode(RELAY_LIMIT_REASON));
         await stream.flush(5000).catch(() => {});
         await stream.close();
         const why = peerFlags & F_RELAY
-          ? "The receiver turned on “Hide my IP address”, so this file would have to go through the relay."
+          ? "The receiver turned on “Use relay”, so this file would have to go through the relay."
           : "";
         throw new Error(`${why} ${RELAY_LIMITS} ${RELAY_LIMIT_HINT}`.trim());
       }
 
-      await stream.send(T_META, json({ name: file.name, size: file.size, type: file.type || "" }));
+      await stream.send(T_META, json(meta));
       ui.waitingAccept();
       const reply = await inbox.next();
       if (reply.type === T_DECLINE) { await stream.close(); return ui.done("The receiver declined the file."); }
@@ -352,7 +367,7 @@ export function startSend(file, opts, ui) {
       }
       await sleep(300);           // let our final ack reach the receiver
       await stream.close();
-      ui.done(`Sent ${file.name}. The receiver has it.`);
+      ui.done(isText ? "Text sent. The receiver has it." : `Sent ${file.name}. The receiver has it.`);
     } catch (e) {
       await teardown(ctl);
       throw e;
@@ -363,10 +378,11 @@ export function startSend(file, opts, ui) {
 
 // ---- receive -------------------------------------------------------------------------
 
+// opts: { relayOnly: ask the sender to use the relay instead of connecting directly }
 // ui: { status(text), hint(text), connected(kind), offer(meta) -> Promise<sink|null>,
-//       progress(done, total, bytesPerSec), done(text) }
-// A sink is { write(Uint8Array), close(), abort() } created by the UI (it needs
-// the user's click to open a save dialog).
+//       text(string), progress(done, total, bytesPerSec), done(text) }
+// A sink is { write(Uint8Array), close(), abort() } created by the UI once the
+// user accepts. Text is collected in the page and handed to ui.text.
 export function startReceive(codeText, opts, ui) {
   const ctl = { cancelled: false, stream: null, rdv: null };
   ctl.cancel = () => cancel(ctl);
@@ -427,7 +443,7 @@ export function startReceive(codeText, opts, ui) {
       }
 
       let pipe;
-      if (decision === "webrtc") {
+      if (decision === D_WEBRTC) {
         pipe = rtcPipe && (await Promise.race([rtcPipe, sleep(15000).then(() => null)]));
         if (!pipe) throw new Error("Couldn't connect to the sender. Please try again.");
       } else {
@@ -438,7 +454,7 @@ export function startReceive(codeText, opts, ui) {
       rdv.close();
       const stream = (ctl.stream = new SecureStream(pipe, rdv.keys.dataR2S, rdv.keys.dataS2R));
       ui.connected(decision);
-      ui.status("Connected. Waiting for the file details…");
+      ui.status("Connected. Waiting for the details…");
 
       const inbox = new Inbox();
       let meta = null, received = 0;
@@ -462,8 +478,10 @@ export function startReceive(codeText, opts, ui) {
       if (typeof meta.name !== "string" || !Number.isSafeInteger(meta.size) || meta.size < 0)
         throw new Error("The sender sent invalid file details.");
       meta.name = safeName(meta.name);
+      const isText = meta.kind === "text";
+      if (isText && meta.size > MAX_TEXT) throw new Error("The sender sent too much text.");
 
-      sink = await ui.offer(meta);
+      sink = isText ? textSink() : await ui.offer(meta);
       if (ctl.cancelled) throw new CancelledError();
       if (!sink) {
         await stream.send(T_DECLINE);
@@ -480,13 +498,14 @@ export function startReceive(codeText, opts, ui) {
         if (m.type === T_END) break;
       }
       if (received !== meta.size) throw new Error("The transfer ended early.");
-      ui.status("Saving…");
+      ui.status(isText ? "Finishing…" : "Saving…");
       await sink.close();
+      if (isText) ui.text(sink.text);
       sink = null;
       await stream.send(T_DONE);
       await stream.flush(5000).catch(() => {});
       await stream.close();
-      ui.done(`Received ${meta.name}.`);
+      ui.done(isText ? "Text received." : `Received ${meta.name}. It's in your downloads.`);
     } catch (e) {
       if (sink) { try { await sink.abort(); } catch {} }
       await teardown(ctl);             // flushes the stream (e.g. a CANCEL) first
@@ -498,6 +517,16 @@ export function startReceive(codeText, opts, ui) {
 }
 
 // ---- shared ----------------------------------------------------------------------
+
+function textSink() {
+  const parts = [];
+  return {
+    text: "",
+    write(chunk) { parts.push(chunk.slice()); },
+    close() { this.text = new TextDecoder("utf-8").decode(C.concat(...parts)); parts.length = 0; },
+    abort() { parts.length = 0; },
+  };
+}
 
 async function cancel(ctl) {
   if (ctl.cancelled) return;

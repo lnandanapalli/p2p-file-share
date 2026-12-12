@@ -21,6 +21,12 @@ package main
 // working, so direct peer-to-peer transfers, which cost nothing, still work
 // after the monthly budget is spent. Only relayed file data is refused.
 //
+// That allowance is per session, and anyone can open a new session every
+// few seconds, so handshake-sized traffic alone could still run up the bill
+// without end. Past the monthly cap plus handshakeReserve (a tenth of it),
+// everything is refused, handshakes too, until the next month. Real
+// handshakes are a few KB each, so only abuse gets that far.
+//
 // The monthly counter is kept in memory and, if RELAY_USAGE_FILE is set,
 // saved there every sweep so it survives restarts. On App Service (custom
 // container) point it at persistent storage, e.g. /home/relay-usage.json
@@ -50,6 +56,10 @@ const (
 	// Bytes each session may always relay, even past a cap. Handshakes are
 	// a few KB; this leaves plenty of room without allowing real transfers.
 	handshakeAllowance = 256 << 10
+
+	// Past monthlyMax, handshakes may use this fraction of it more (see the
+	// top of the file); after that the relay refuses everything.
+	handshakeReserveDiv = 10
 
 	// Rough per-response cost of HTTP headers + TLS framing, added to each
 	// /recv response so the count errs on the high side.
@@ -125,17 +135,23 @@ func (b *budget) addSent(n int) {
 // allowPush reports whether client ip, in a session that has already pushed
 // sessionBytes, may push `added` more. The first handshakeAllowance bytes of
 // every session are always allowed and never count against the IP.
+//
+// Once the month's egress passes the cap plus the handshake reserve, nothing
+// is allowed, not even handshakes.
 func (b *budget) allowPush(ip string, sessionBytes, added int64) bool {
 	total := sessionBytes + added
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollover()
+	if b.monthlyMax > 0 && b.sent >= b.monthlyMax+b.monthlyMax/handshakeReserveDiv {
+		return false
+	}
 	if total <= handshakeAllowance {
 		return true
 	}
 	if b.sessionMax > 0 && total > b.sessionMax {
 		return false
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.rollover()
 	if b.monthlyMax > 0 && b.sent >= b.monthlyMax {
 		return false
 	}

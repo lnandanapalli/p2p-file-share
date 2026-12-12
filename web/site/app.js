@@ -240,6 +240,7 @@ function pickFile(file) {
     $("file").value = "";
     status(`${file.name} (${fmtBytes(file.size)}) is too big to send with “Use relay”. ` +
       `${RELAY_LIMITS} Turn it off to send this file directly.`, "bad");
+    finished = true;     // cleared by the next pick or tab switch
     return;
   }
   sendItem({ kind: "file", file }, `${file.name} (${fmtBytes(file.size)})`);

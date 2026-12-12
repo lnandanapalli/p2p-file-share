@@ -8,6 +8,7 @@ import { registerDownloads, openDownload, streamingLikely, saveUrl } from "./dow
 const $ = (id) => document.getElementById(id);
 let active = null;         // the running session, if any
 let offerResolve = null;   // pending Accept/Decline answer
+let savedUrl = null;       // blob: URL of the last file collected in memory
 let tab = "send";          // "send" | "recv"
 let mode = "file";         // "file" | "text": what the sender sends
 let finished = false;      // a session ended and its result is still on screen
@@ -89,6 +90,8 @@ function reset(keepCode = false) {
   $("bar").style.width = "0";
   $("detail").textContent = "";
   $("save-again").hidden = true;
+  $("save-again").replaceChildren();
+  forgetSaved();
   $("cancel").hidden = true;
   $("again").hidden = true;
   lock(false);
@@ -336,12 +339,19 @@ function offer(meta) {
       $("accept").disabled = $("decline").disabled = true;
       status("Starting the download…");
       const sink = await openDownload(meta, () => cancelActive("You cancelled the download."));
-      if (!offerResolve) { sink.abort(); return; }      // cancelled meanwhile
+      if (offerResolve !== resolve) { sink.abort(); return; }   // cancelled meanwhile (maybe a new offer is up)
       offerResolve = null;
       $("offer").hidden = true;
       resolve(wrapSink(sink, meta));
     };
   });
+}
+
+// Release the last in-memory file. Its blob: URL holds the whole file until
+// it is revoked; the page no longer reloads between transfers.
+function forgetSaved() {
+  if (savedUrl) URL.revokeObjectURL(savedUrl);
+  savedUrl = null;
 }
 
 // If the file had to be collected in memory, keep a link in case the
@@ -353,6 +363,8 @@ function wrapSink(sink, meta) {
     abort: () => sink.abort(),
     async close() {
       await sink.close();
+      forgetSaved();
+      savedUrl = sink.url;
       const again = Object.assign(document.createElement("a"), { href: sink.url, download: meta.name, textContent: "save it here" });
       again.onclick = (e) => { e.preventDefault(); saveUrl(sink.url, meta.name); };
       $("save-again").replaceChildren("If the download didn't start, ", again, ".");

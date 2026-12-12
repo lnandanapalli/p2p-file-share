@@ -296,7 +296,7 @@ export const RELAY_MAX_FILE = 120 * 1000 * 1000;
 export const RELAY_LIMITS =
   "The relay carries files up to 120 MB, 512 MB per network per month, and has a monthly total.";
 export const RELAY_LIMIT_HINT =
-  "Try again without “Hide my IP address”, or from a different network " +
+  "Try again without “Use relay”, or from a different network " +
   "(home Wi-Fi rather than mobile data or an office network).";
 
 export class SecureStream {

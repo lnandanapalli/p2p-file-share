@@ -1721,6 +1721,25 @@ namespace P2PShellV2
             public Bits(long n) { b = new byte[(n + 7) / 8 + 1]; }
             public bool Get(long i) { return (b[i >> 3] & (1 << (int)(i & 7))) != 0; }
             public void Set(long i) { b[i >> 3] |= (byte)(1 << (int)(i & 7)); }
+            // How many chunks from 0 on are all set (the first unset one).
+            public long Prefix()
+            {
+                long i = 0;
+                while (i < b.Length && b[i] == 0xFF) i++;
+                long n = i * 8;
+                while (n < (long)b.Length * 8 && Get(n)) n++;
+                return n;
+            }
+        }
+
+        // Chunks are written where they belong as they arrive, out of order,
+        // so a stopped receive can leave gaps past the first missing chunk.
+        // Keep only the unbroken start: resume checks that prefix and would
+        // otherwise find the gaps and give up.
+        static void ClosePartial(FileStream tmp, Bits got, long filesize)
+        {
+            try { tmp.SetLength(Math.Min(got.Prefix() * Cfg.ChunkSize, filesize)); } catch (IOException) { }
+            tmp.Close();
         }
 
         // Answers already computed during this resume negotiation: the sender
@@ -2381,10 +2400,10 @@ namespace P2PShellV2
                         U.Line("\n  Transfer stalled -- no data received for " + (int)Cfg.StallTimeout +
                                "s. Sender may have disconnected.");
                         SendAbort(sock, c, peer, "STALL");
-                        tmp.Close(); PartialSaved(working);
+                        ClosePartial(tmp, got, filesize); PartialSaved(working);
                         return null;
                     }
-                    if (QuotaHit(sock)) { tmp.Close(); PartialSaved(working); return null; }
+                    if (QuotaHit(sock)) { ClosePartial(tmp, got, filesize); PartialSaved(working); return null; }
                     byte[] raw; IPEndPoint addr;
                     if (!sock.Recv(0.25, out raw, out addr)) continue;
                     byte pt; byte[] pl;
@@ -2406,7 +2425,7 @@ namespace P2PShellV2
                             {
                                 U.Line("\n  Disk write error: " + e.Message);
                                 SendAbort(sock, c, peer, "ERROR");
-                                tmp.Close(); PartialSaved(working);
+                                ClosePartial(tmp, got, filesize); PartialSaved(working);
                                 return null;
                             }
                             got.Set(seq); gotCount++;
@@ -2433,7 +2452,7 @@ namespace P2PShellV2
                         string reason = pl.Length > 0 ? U.Printable(Encoding.UTF8.GetString(pl)) : "ABORT";
                         if (!PrintRelayAbort(reason))
                             U.Line("\n  Sender cancelled the transfer (" + reason + ").");
-                        tmp.Close(); PartialSaved(working);
+                        ClosePartial(tmp, got, filesize); PartialSaved(working);
                         return null;
                     }
                 }
@@ -2444,7 +2463,7 @@ namespace P2PShellV2
             catch (CancelledException)
             {
                 SendAbort(sock, c, peer, "CANCEL");
-                tmp.Close();
+                ClosePartial(tmp, got, filesize);
                 U.Line("\n  Cancelled by receiver.");
                 PartialSaved(working);
                 return null;

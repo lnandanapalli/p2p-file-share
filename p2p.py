@@ -2427,6 +2427,17 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
     def _all_in():
         return got_bits.count >= total_chunks
 
+    def _close_partial():
+        # Chunks are written where they belong as they arrive, out of order,
+        # so the file can have gaps past the first missing chunk. Keep only
+        # the unbroken start: resume checks that prefix and would otherwise
+        # find the gaps and give up.
+        try:
+            tmp.truncate(min(got_bits.prefix() * CHUNK_SIZE, filesize))
+        except OSError:
+            pass
+        tmp.close()
+
     try:
         # Leave only once every chunk is in AND the sender has said DONE. If
         # we left as soon as the last chunk arrived, a lost final ACK would
@@ -2441,11 +2452,11 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 print(f"\n  Transfer stalled -- no data received for "
                       f"{STALL_TIMEOUT}s. Sender may have disconnected.")
                 _send_abort_signal(sock, cipher, peer, "STALL")
-                tmp.close()
+                _close_partial()
                 _partial_saved_msg(working_path)
                 return None
             if _relay_quota_hit(sock):
-                tmp.close()
+                _close_partial()
                 _partial_saved_msg(working_path)
                 return None
 
@@ -2478,7 +2489,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                     except OSError as e:
                         print(f"\n  Disk write error: {e}")
                         _send_abort_signal(sock, cipher, peer, "ERROR")
-                        tmp.close()
+                        _close_partial()
                         _partial_saved_msg(working_path)
                         return None
                     got_bits.set(seq)
@@ -2516,7 +2527,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
                 reason = _printable(payload.decode("utf-8", "replace")) if payload else "ABORT"
                 if not _print_relay_abort(reason):
                     print(f"\n  Sender cancelled the transfer ({reason}).")
-                tmp.close()
+                _close_partial()
                 _partial_saved_msg(working_path)
                 return None
 
@@ -2538,7 +2549,7 @@ def recv_file_reliable(sock, peer, cipher, connect_timeout=CONNECT_TIMEOUT,
 
     except KeyboardInterrupt:
         _send_abort_signal(sock, cipher, peer, "CANCEL")
-        tmp.close()
+        _close_partial()
         print("\n  Cancelled by receiver.")
         _partial_saved_msg(working_path)
         return None
@@ -2617,6 +2628,14 @@ class _Bits:
         self._b[byte] |= bit
         self.count += 1
         return True
+
+    def prefix(self):
+        """How many chunks from 0 on are all marked (the first unmarked one)."""
+        full = len(self._b) - len(self._b.lstrip(b"\xff"))   # whole bytes, at C speed
+        n = full * 8
+        while n < len(self._b) * 8 and self.get(n):
+            n += 1
+        return n
 
     def set_range(self, n):
         """Mark 0 .. n-1 (only used on a fresh instance)."""

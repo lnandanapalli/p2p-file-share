@@ -1,12 +1,18 @@
 // Page logic: wires the UI to session.js.
 
-import { startSend, startReceive, CancelledError } from "./session.js";
+import { startSend, startReceive, CancelledError, MAX_TEXT, D_WEBRTC } from "./session.js";
 import { RELAY_MAX_FILE, RELAY_LIMITS } from "./transport.js";
 import { MismatchError, parseCode } from "./crypto.js";
+import { registerDownloads, openDownload, streamingLikely, saveUrl } from "./download.js";
 
 const $ = (id) => document.getElementById(id);
 let active = null;         // the running session, if any
 let offerResolve = null;   // pending Accept/Decline answer
+let savedUrl = null;       // blob: URL of the last file collected in memory
+let tab = "send";          // "send" | "recv"
+let mode = "file";         // "file" | "text": what the sender sends
+let finished = false;      // a session ended and its result is still on screen
+let cancelReason = "";     // shown instead of "Cancelled." when set
 
 // ---- formatting
 
@@ -25,21 +31,70 @@ function fmtEta(sec) {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
 }
 
-// ---- tabs
+// ---- mode (file / text) and tabs (send / receive)
 
-function showTab(name) {
-  const send = name === "send";
+function render() {
+  const send = tab === "send", text = mode === "text";
   $("tab-send").setAttribute("aria-selected", String(send));
   $("tab-recv").setAttribute("aria-selected", String(!send));
   $("send-pane").hidden = !send;
   $("recv-pane").hidden = send;
+  $("mode-file").setAttribute("aria-checked", String(!text));
+  $("mode-text").setAttribute("aria-checked", String(text));
+  $("drop").hidden = text;
+  $("text-form").hidden = !text;
+  $("headline").innerHTML = text ? "Send text to anyone<br>with a short code." : "Send a file to anyone<br>with a short code.";
 }
-$("tab-send").onclick = () => !active && showTab("send");
-$("tab-recv").onclick = () => !active && showTab("recv");
 
-function lockTabs(locked) {
-  $("tab-send").disabled = locked;
-  $("tab-recv").disabled = locked;
+function switchTo(newTab, newMode) {
+  if (active) return;
+  if (finished) reset();
+  tab = newTab ?? tab;
+  mode = newMode ?? mode;
+  render();
+}
+
+$("tab-send").onclick = () => switchTo("send");
+$("tab-recv").onclick = () => switchTo("recv");
+$("mode-file").onclick = () => switchTo(null, "file");
+$("mode-text").onclick = () => switchTo(null, "text");
+
+function lock(on) {
+  for (const id of ["tab-send", "tab-recv", "mode-file", "mode-text", "send-relay", "recv-relay"]) $(id).disabled = on;
+}
+
+// Back to a fresh form on the same tab and mode: no page reload.
+function reset(keepCode = false) {
+  finished = false;
+  cancelReason = "";
+  $("send-pick").hidden = false;
+  $("send-info").hidden = true;
+  $("code-box").hidden = true;
+  $("code").textContent = "";
+  $("file").value = "";
+  $("text-btn").disabled = !$("text-input").value;
+  $("code-input").disabled = false;
+  $("recv-btn").disabled = false;
+  if (!keepCode) $("code-input").value = "";
+  $("offer").hidden = true;
+  $("accept").disabled = false;
+  $("decline").disabled = false;
+  $("text-out").hidden = true;
+  $("text-received").value = "";
+  $("status-box").hidden = true;
+  $("status").textContent = "";
+  $("status").className = "";
+  hint("");
+  $("via").hidden = true;
+  $("progress").hidden = true;
+  $("bar").style.width = "0";
+  $("detail").textContent = "";
+  $("save-again").hidden = true;
+  $("save-again").replaceChildren();
+  forgetSaved();
+  $("cancel").hidden = true;
+  $("again").hidden = true;
+  lock(false);
 }
 
 // ---- status area
@@ -67,33 +122,42 @@ function progress(done, total, bps) {
   let d = `${fmtBytes(done)} of ${fmtBytes(total)} · ${pct}%`;
   if (bps > 0 && done < total) d += ` · ${fmtBytes(bps)}/s · ${fmtEta((total - done) / bps)}`;
   $("detail").textContent = d;
-  status(done < total ? (sendingMode ? "Sending…" : "Receiving…") : "Finishing…");
+  status(done < total ? (tab === "send" ? "Sending…" : "Receiving…") : "Finishing…");
 }
 
-// Which transport is in use is an implementation detail: log it, don't show it.
 function connected(kind) {
-  console.info(`Connected via ${kind === "webrtc" ? "WebRTC (direct)" : "the relay"}.`);
+  const direct = kind === D_WEBRTC;
+  $("via").hidden = false;
+  $("via").textContent = direct ? "Connected directly (WebRTC)" : "Connected through the relay";
+  $("via").className = direct ? "via direct" : "via";
+  console.info(`Connected via ${direct ? "WebRTC (direct)" : "the relay"}.`);
 }
 
-let sendingMode = true;
-
-function begin(isSend) {
-  sendingMode = isSend;
-  lockTabs(true);
+function begin() {
+  finished = false;
+  lock(true);
+  $("status-box").hidden = false;
   $("cancel").hidden = false;
   $("again").hidden = true;
   hint("");
+  $("via").hidden = true;
   window.addEventListener("beforeunload", warnLeave);
 }
 
-function finish(text, kind) {
+function finish(text, kind, sentText) {
   status(text, kind);
   hint("");
   $("cancel").hidden = true;
   $("again").hidden = false;
-  $("again").textContent = sendingMode ? "Send another file" : "Receive another file";
+  $("again").textContent = tab === "send"
+    ? (sentText ? "Send more text" : "Send another file")
+    : "Receive another";
+  $("again").dataset.keep = kind === "bad" && tab === "recv" ? "1" : "";
   $("offer").hidden = true;
+  if (kind === "bad") $("progress").hidden = true;
   active = null;
+  finished = true;
+  lock(false);
   window.removeEventListener("beforeunload", warnLeave);
 }
 
@@ -106,55 +170,80 @@ function explain(err) {
   return err && err.message ? err.message : String(err);
 }
 
-async function run(ctl) {
+async function run(ctl, sentText = false) {
   active = ctl;
   try {
     await ctl.result;
   } catch (e) {
-    finish(ctl.cancelled ? "Cancelled." : explain(e), ctl.cancelled ? "" : "bad");
+    if (ctl.cancelled) finish(cancelReason || "Cancelled.", cancelReason ? "bad" : "", sentText);
+    else finish(explain(e), "bad", sentText);
   }
 }
 
-$("cancel").onclick = async () => {
+async function cancelActive(reason = "") {
   if (!active) return;
+  cancelReason = reason;
   $("cancel").disabled = true;
   if (offerResolve) { offerResolve(null); offerResolve = null; }
   await active.cancel();
   $("cancel").disabled = false;
+}
+
+$("cancel").onclick = () => cancelActive();
+// Start again on the same tab and mode. After a failed receive the code stays,
+// so a typo can be fixed.
+$("again").onclick = () => {
+  reset($("again").dataset.keep === "1");
+  if (tab === "send" && mode === "text") $("text-input").focus();
+  if (tab === "recv") $("code-input").focus();
 };
-$("again").onclick = () => { location.href = location.pathname; };
 
 // ---- send
 
-function pickFile(file) {
-  if (!file || active) return;
-  if ($("send-relay").checked && file.size > RELAY_MAX_FILE) {
-    // Don't start a code that can't work; let them untick the box or pick another file.
-    $("file").value = "";
-    status(`${file.name} (${fmtBytes(file.size)}) is too big to send with “Hide my IP address”. ` +
-      `${RELAY_LIMITS} Turn it off to send this file directly.`, "bad");
-    return;
-  }
+function sendItem(item, label) {
+  if (active) return;
   $("send-pick").hidden = true;
   $("send-info").hidden = false;
-  $("send-file").textContent = `${file.name} (${fmtBytes(file.size)})`;
-  begin(true);
+  $("send-file").textContent = label;
+  begin();
   status("Preparing…");
-  const ctl = startSend(file, { relayOnly: $("send-relay").checked }, {
-    code(code) {
-      $("code").textContent = code;
-      $("code-box").hidden = false;
-      $("copy-code").onclick = () => copy(code, $("copy-code"), "Copy code");
-      $("copy-link").onclick = () => copy(`${location.origin}${location.pathname}#${code}`, $("copy-link"), "Copy link");
-    },
-    status: (t) => status(t),
-    hint,
-    connected(kind) { $("code-box").hidden = true; connected(kind); },
-    waitingAccept: () => status("Waiting for the receiver to accept…"),
-    progress,
-    done: (t) => finish(t, "ok"),
-  });
-  run(ctl);
+  const isText = item.kind === "text";
+  const opts = { relayOnly: $("send-relay").checked };
+  let ctl;
+  try {
+    ctl = startSend(item, opts, {
+      code(code) {
+        $("code").textContent = code;
+        $("code-box").hidden = false;
+        $("copy-code").onclick = () => copy(code, $("copy-code"), "Copy code");
+        $("copy-link").onclick = () => copy(`${location.origin}${location.pathname}#${code}`, $("copy-link"), "Copy link");
+      },
+      status: (t) => status(t),
+      hint,
+      connected(kind) { $("code-box").hidden = true; connected(kind); },
+      waitingAccept: () => status(isText ? "Sending…" : "Waiting for the receiver to accept…"),
+      progress: isText ? () => {} : progress,
+      done: (t) => finish(t, "ok", isText),
+    });
+  } catch (e) {
+    finish(explain(e), "bad", isText);
+    return;
+  }
+  run(ctl, isText);
+}
+
+function pickFile(file) {
+  if (!file || active || mode !== "file" || tab !== "send") return;
+  if (finished) reset();
+  if ($("send-relay").checked && file.size > RELAY_MAX_FILE) {
+    // Don't start a code that can't work; let them turn the relay off or pick another file.
+    $("file").value = "";
+    status(`${file.name} (${fmtBytes(file.size)}) is too big to send with “Use relay”. ` +
+      `${RELAY_LIMITS} Turn it off to send this file directly.`, "bad");
+    finished = true;     // cleared by the next pick or tab switch
+    return;
+  }
+  sendItem({ kind: "file", file }, `${file.name} (${fmtBytes(file.size)})`);
 }
 
 async function copy(text, btn, label) {
@@ -178,12 +267,34 @@ drop.addEventListener("drop", (e) => {
   if (e.dataTransfer.files.length) pickFile(e.dataTransfer.files[0]);
 });
 
+const textBytes = (t) => new TextEncoder().encode(t).length;
+$("text-input").oninput = () => {
+  const t = $("text-input").value;
+  const n = textBytes(t);
+  $("text-count").textContent = n > MAX_TEXT
+    ? `Too long: ${fmtBytes(n)} (at most ${fmtBytes(MAX_TEXT)}). Send it as a file instead.`
+    : `${t.length.toLocaleString()} character${t.length === 1 ? "" : "s"}`;
+  $("text-count").classList.toggle("bad", n > MAX_TEXT);
+  $("text-btn").disabled = !t || n > MAX_TEXT;
+};
+$("text-form").onsubmit = (e) => {
+  e.preventDefault();
+  const t = $("text-input").value;
+  if (!t || textBytes(t) > MAX_TEXT || active) return;
+  sendItem({ kind: "text", text: t }, `Text (${t.length.toLocaleString()} character${t.length === 1 ? "" : "s"})`);
+};
+// Ctrl/Cmd+Enter sends.
+$("text-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("text-form").requestSubmit(); }
+});
+
 // ---- receive
 
 $("recv-form").onsubmit = (e) => {
   e.preventDefault();
   if (active) return;
   const text = $("code-input").value;
+  if (finished) reset(true);
   try {
     parseCode(text);
   } catch (err) {
@@ -192,108 +303,95 @@ $("recv-form").onsubmit = (e) => {
   }
   $("code-input").disabled = true;
   $("recv-btn").disabled = true;
-  $("recv-relay").disabled = true;
-  begin(false);
+  begin();
   status("Connecting…");
   const ctl = startReceive(text, { relayOnly: $("recv-relay").checked }, {
     status: (t) => status(t),
     hint,
     connected,
     offer: (meta) => offer(meta),
+    text: (t) => showText(t),
     progress,
     done: (t) => finish(t, "ok"),
   });
   run(ctl);
 };
 
-const canSaveToDisk = typeof window.showSaveFilePicker === "function";
+function showText(t) {
+  $("text-out").hidden = false;
+  $("text-received").value = t;
+  $("progress").hidden = true;
+  $("detail").textContent = "";
+  $("copy-text").onclick = () => copy(t, $("copy-text"), "Copy text");
+}
 
 function offer(meta) {
   $("offer").hidden = false;
   $("offer-name").textContent = meta.name;
   $("offer-size").textContent = fmtBytes(meta.size);
   const note = $("offer-note");
-  note.hidden = canSaveToDisk || meta.size < 1024 ** 3;
-  note.textContent = "This browser keeps the whole file in memory until it finishes, so a file this big may fail. " +
-    "Chrome or Edge save straight to disk instead.";
+  note.hidden = streamingLikely() || meta.size < 1024 ** 3;
+  note.textContent = "This browser keeps the whole file in memory until it finishes, so a file this big may fail.";
   status("The sender wants to send you this file.");
   return new Promise((resolve) => {
     offerResolve = resolve;
     $("decline").onclick = () => { offerResolve = null; $("offer").hidden = true; resolve(null); };
     $("accept").onclick = async () => {
-      // The save dialog must open straight from the click.
-      let sink;
-      try {
-        sink = canSaveToDisk ? await diskSink(meta) : memorySink(meta);
-      } catch (e) {
-        if (e && e.name === "AbortError") return;      // closed the dialog: ask again
-        sink = memorySink(meta);
-      }
+      $("accept").disabled = $("decline").disabled = true;
+      status("Starting the download…");
+      const sink = await openDownload(meta, () => cancelActive("You cancelled the download."));
+      if (offerResolve !== resolve) { sink.abort(); return; }   // cancelled meanwhile (maybe a new offer is up)
       offerResolve = null;
       $("offer").hidden = true;
-      resolve(sink);
+      resolve(wrapSink(sink, meta));
     };
   });
 }
 
-async function diskSink(meta) {
-  const handle = await window.showSaveFilePicker({ suggestedName: meta.name });
-  const w = await handle.createWritable();
-  return {
-    write: (chunk) => w.write(chunk),
-    close: () => w.close(),
-    abort: () => w.abort(),
-  };
+// Release the last in-memory file. Its blob: URL holds the whole file until
+// it is revoked; the page no longer reloads between transfers.
+function forgetSaved() {
+  if (savedUrl) URL.revokeObjectURL(savedUrl);
+  savedUrl = null;
 }
 
-// Without a save dialog the file is collected in the page. Chunks are merged
-// into Blobs every few MB: the browser can keep Blob data outside the
-// JavaScript heap, and thousands of small arrays make garbage collection crawl.
-function memorySink(meta) {
-  const blobs = [];
-  let parts = [], partBytes = 0;
-  const merge = () => {
-    if (parts.length) blobs.push(new Blob(parts));
-    parts = [];
-    partBytes = 0;
-  };
+// If the file had to be collected in memory, keep a link in case the
+// browser blocked the automatic download.
+function wrapSink(sink, meta) {
+  if (sink.streaming) return sink;
   return {
-    write(chunk) {
-      parts.push(chunk);
-      if ((partBytes += chunk.length) >= 8 * 1024 * 1024) merge();
-    },
-    close() {
-      merge();
-      const blob = new Blob(blobs, { type: meta.type || "application/octet-stream" });
-      blobs.length = 0;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = meta.name;
-      a.hidden = true;
-      document.body.appendChild(a);
-      a.click();
-      // Keep a link (and the blob) in case the browser blocked the download.
-      const again = Object.assign(document.createElement("a"), { href: url, download: meta.name, textContent: "save it here" });
+    write: (c) => sink.write(c),
+    abort: () => sink.abort(),
+    async close() {
+      await sink.close();
+      forgetSaved();
+      savedUrl = sink.url;
+      const again = Object.assign(document.createElement("a"), { href: sink.url, download: meta.name, textContent: "save it here" });
+      again.onclick = (e) => { e.preventDefault(); saveUrl(sink.url, meta.name); };
       $("save-again").replaceChildren("If the download didn't start, ", again, ".");
       $("save-again").hidden = false;
     },
-    abort() { parts = []; blobs.length = 0; },
   };
 }
 
 // ---- start-up
 
+render();
 if (!window.isSecureContext || !crypto.subtle) {
   status("This page must be opened over HTTPS.", "bad");
   $("drop").style.pointerEvents = "none";
   $("recv-btn").disabled = true;
-} else if (location.hash.length > 1) {
-  // Opened from a share link: fill in the code, then drop it from the address bar.
-  let code = location.hash.slice(1);
-  try { code = decodeURIComponent(code); } catch { /* a malformed link: use it as typed */ }
-  $("code-input").value = code;
-  history.replaceState(null, "", location.pathname + location.search);
-  showTab("recv");
-  $("recv-btn").focus();
+  $("text-btn").disabled = true;
+} else {
+  registerDownloads();
+  if (location.hash.length > 1) {
+    // Opened from a share link: fill in the code, then drop it from the address bar.
+    let code = location.hash.slice(1);
+    try { code = decodeURIComponent(code); } catch { /* a malformed link: use it as typed */ }
+    $("code-input").value = code;
+    history.replaceState(null, "", location.pathname + location.search);
+    tab = "recv";
+    render();
+    $("recv-btn").focus();
+  }
 }

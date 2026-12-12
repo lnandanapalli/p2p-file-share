@@ -230,6 +230,17 @@ class BitsTests(unittest.TestCase):
             self.assertEqual([i for i in range(100) if b.get(i)], list(range(n)))
 
 
+    def test_prefix_is_the_first_missing_chunk(self):
+        b = p2p._Bits(100)
+        self.assertEqual(b.prefix(), 0)
+        b.set_range(17)
+        b.set(40)                       # out of order, past a gap
+        self.assertEqual(b.prefix(), 17)
+        for i in range(17, 100):
+            b.set(i)
+        self.assertEqual(b.prefix(), 100)
+
+
 class PrefixHashTests(unittest.TestCase):
     def test_matches_plain_sha256_for_any_prefix(self):
         d = tempfile.mkdtemp()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,6 +44,45 @@ func TestMonthlyCapRefusesRelayedDataButNotHandshakes(t *testing.T) {
 		do(t, "GET", "/relay/"+tok+"/s2r/recv?rid=0123456789abcdef", ip, nil) // drain
 	}
 	t.Fatal("relayed data was never refused after the monthly cap")
+}
+
+// Handshakes don't get through forever: past the cap plus the handshake
+// reserve, the relay refuses everything, so new sessions can't keep using
+// their handshake allowance to run up the bill.
+func TestHardCeilingRefusesHandshakesToo(t *testing.T) {
+	withBudget(t, &budget{monthlyMax: 1000})
+	egress.addSent(1000 + 1000/handshakeReserveDiv)
+	r := do(t, "POST", "/relay/"+uniq("h")+"/s2r/send", uniqIP(), chunk(100))
+	if r.Code != 403 {
+		t.Fatalf("handshake past the hard ceiling: got %d, want 403", r.Code)
+	}
+}
+
+// Parallel POSTs to one session must not all slip past the per-session cap.
+func TestSessionCapHoldsUnderParallelSends(t *testing.T) {
+	const per = 60000
+	withBudget(t, &budget{sessionMax: handshakeAllowance + 3*per})
+	tok := uniq("p")
+	path := "/relay/" + tok + "/s2r/send"
+	ip := uniqIP()
+	codes := make(chan int, 16)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); codes <- do(t, "POST", path, ip, chunk(per)).Code }()
+	}
+	wg.Wait()
+	close(codes)
+	ok := 0
+	for c := range codes {
+		if c == 200 {
+			ok++
+		}
+	}
+	// handshakeAllowance (256 KiB) + 3*60000 fits 7 chunks of 60000.
+	if max := (handshakeAllowance + 3*per) / per; ok > max {
+		t.Fatalf("%d parallel sends accepted, the cap allows at most %d", ok, max)
+	}
 }
 
 func TestSessionCap(t *testing.T) {

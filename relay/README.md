@@ -57,6 +57,10 @@ Pushes to `main` publish the relay image to GitHub Container Registry and can de
   256 KB of each session, which never count against anything. So short-code
   handshakes, and therefore direct peer-to-peer transfers (which cost
   nothing), keep working for everyone. Only relayed file data is refused.
+  Because anyone can open new sessions, that allowance has a ceiling too:
+  once the month's total passes the cap by a further tenth (55 GB with the
+  default 50), everything is refused, handshakes included, until the next
+  month. Real handshakes are a few KB, so only abuse gets that far.
   The count includes a small per-response allowance for headers, so it errs
   high; still set an Azure budget alert as a backstop.
 - Health check: `GET /healthz`.

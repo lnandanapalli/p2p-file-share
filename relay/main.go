@@ -314,6 +314,11 @@ type session struct {
 	// directions), for the per-session cap in budget.go.
 	pushed atomic.Int64
 
+	// sendMu serializes the check-then-count of /send in this session, so
+	// parallel POSTs can't all pass the per-session cap before any of them
+	// is counted.
+	sendMu sync.Mutex
+
 	// capped is set once a push was refused for being over a cap. From then
 	// on /recv answers 403 too (after delivering anything still queued), so
 	// the other side learns the transfer is over instead of waiting it out:
@@ -624,6 +629,8 @@ func handleSend(w http.ResponseWriter, r *http.Request, ip string, s *session, d
 	for _, p := range packets {
 		added += int64(len(p))
 	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	before := s.pushed.Load()
 	if !egress.allowPush(ip, before, added) {
 		// Monthly, per-IP or per-transfer relay budget used up. Not 429/503,
